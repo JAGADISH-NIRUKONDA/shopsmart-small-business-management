@@ -245,4 +245,43 @@ productsRouter.patch(
   }
 );
 
+productsRouter.delete(
+  "/:id",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const id = String(request.params.id ?? "").trim();
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        response.status(400).json({ error: "Invalid product id" });
+        return;
+      }
+
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const product = await Product.findOneAndUpdate(
+        { _id: id, shopId, isArchived: false },
+        { $set: { isArchived: true, isActive: false, archivedAt: new Date() } },
+        { new: true }
+      ).lean();
+
+      if (!product) {
+        response.status(404).json({ error: "Product not found" });
+        return;
+      }
+
+      response.status(200).json({ message: "Product archived", product });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
 export default productsRouter;
