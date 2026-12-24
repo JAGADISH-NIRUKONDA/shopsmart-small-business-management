@@ -45,9 +45,47 @@ function isDuplicateKeyError(error: unknown): boolean {
   );
 }
 
+function resolveShopId(
+  request: Request,
+  overrideShopId?: string
+): string | undefined {
+  const shopId =
+    request.user?.role === UserRole.SUPER_ADMIN
+      ? overrideShopId ?? request.user.shopId
+      : request.user?.shopId;
+
+  return shopId && mongoose.Types.ObjectId.isValid(shopId) ? shopId : undefined;
+}
+
 const productsRouter = Router();
 
 productsRouter.use(authenticateJwt);
+
+productsRouter.get(
+  "/",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const products = await Product.find({ shopId, isArchived: false })
+        .sort({ createdAt: -1 })
+        .lean();
+
+      response.status(200).json({ products });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
 
 productsRouter.post(
   "/",
@@ -65,12 +103,9 @@ productsRouter.post(
         return;
       }
 
-      const shopId =
-        request.user?.role === UserRole.SUPER_ADMIN
-          ? parsed.data.shopId ?? request.user.shopId
-          : request.user?.shopId;
+      const shopId = resolveShopId(request, parsed.data.shopId);
 
-      if (!shopId || !mongoose.Types.ObjectId.isValid(shopId)) {
+      if (!shopId) {
         response.status(400).json({ error: "Valid shopId is required" });
         return;
       }
