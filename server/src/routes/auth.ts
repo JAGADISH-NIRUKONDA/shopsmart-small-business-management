@@ -1,5 +1,6 @@
 import bcrypt from "bcryptjs";
 import { Router, type NextFunction, type Request, type Response } from "express";
+import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { z } from "zod";
 import { User, UserRole } from "../models/User.js";
@@ -19,6 +20,11 @@ const registerSchema = z.object({
       (value) => mongoose.Types.ObjectId.isValid(value),
       "Valid shopId is required"
     ),
+});
+
+const loginSchema = z.object({
+  email: z.string().trim().toLowerCase().email("Valid email is required"),
+  password: z.string().min(1, "Password is required"),
 });
 
 const authRouter = Router();
@@ -72,6 +78,64 @@ authRouter.post(
         return;
       }
 
+      next(error);
+    }
+  }
+);
+
+authRouter.post(
+  "/login",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const parsed = loginSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const { email, password } = parsed.data;
+
+      const user = await User.findOne({ email }).select("+passwordHash");
+      if (!user || !user.isActive) {
+        response.status(401).json({ error: "Invalid email or password" });
+        return;
+      }
+
+      const isPasswordValid = await bcrypt.compare(password, user.passwordHash);
+      if (!isPasswordValid) {
+        response.status(401).json({ error: "Invalid email or password" });
+        return;
+      }
+
+      const jwtSecret = process.env.JWT_SECRET;
+      if (!jwtSecret) {
+        throw new Error("JWT_SECRET is not configured");
+      }
+
+      const token = jwt.sign(
+        {
+          userId: user._id.toString(),
+          role: user.role,
+          ...(user.shopId ? { shopId: user.shopId.toString() } : {}),
+        },
+        jwtSecret,
+        {
+          expiresIn: (process.env.JWT_EXPIRES_IN ??
+            "1d") as jwt.SignOptions["expiresIn"],
+        }
+      );
+
+      response.status(200).json({
+        token,
+        user: user.toJSON(),
+      });
+    } catch (error) {
       next(error);
     }
   }
