@@ -11,6 +11,7 @@ import { UserRole } from "../models/User.js";
 import categoriesRouter from "./categories.js";
 
 const TEST_SECRET = "test-jwt-secret";
+const originalFind = Category.find;
 const originalFindOne = Category.findOne;
 const originalCreate = Category.create;
 const originalJwtSecret = process.env.JWT_SECRET;
@@ -35,6 +36,7 @@ function makeToken(shopId: string) {
 }
 
 afterEach(() => {
+  Category.find = originalFind;
   Category.findOne = originalFindOne;
   Category.create = originalCreate;
   if (originalJwtSecret === undefined) {
@@ -146,6 +148,67 @@ describe("POST /api/categories", () => {
         },
         body: JSON.stringify({ name: "" }),
       });
+      assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("GET /api/categories", () => {
+  it("lists categories scoped to authenticated user's shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+
+    Category.find = ((filter: Record<string, unknown>) => {
+      capturedFilter = filter;
+      return {
+        sort: () => ({
+          lean: async () => [
+            { _id: "cat-1", name: "Electronics", shopId, isActive: true },
+          ],
+        }),
+      };
+    }) as unknown as typeof Category.find;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/categories?isActive=true&parentId=null`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      const body = (await res.json()) as {
+        categories: Array<Record<string, unknown>>;
+      };
+
+      assert.equal(res.status, 200);
+      assert.deepEqual(capturedFilter, {
+        shopId,
+        isActive: true,
+        parentId: null,
+      });
+      assert.equal(body.categories.length, 1);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 400 for invalid parentId", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/categories?parentId=bad-id`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
       assert.equal(res.status, 400);
     } finally {
       server.close();
