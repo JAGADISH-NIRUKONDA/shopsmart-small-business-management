@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -43,6 +44,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const isLoggingOutRef = useRef(false);
 
   const login = useCallback(async (payload: LoginRequest) => {
     setIsLoading(true);
@@ -57,18 +59,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
+    if (isLoggingOutRef.current) {
+      return;
+    }
+
+    isLoggingOutRef.current = true;
+    const tokenToRevoke = accessToken;
+    const refreshToRevoke = refreshToken;
+
+    setAccessToken(null);
+    setRefreshToken(null);
+    setUser(null);
     setIsLoading(true);
+
     try {
-      if (accessToken) {
+      if (tokenToRevoke) {
         await logoutRequest(
-          accessToken,
-          refreshToken ? { refreshToken } : {}
+          tokenToRevoke,
+          refreshToRevoke ? { refreshToken: refreshToRevoke } : {}
         );
       }
+    } catch {
+      // Clear local authenticated state even if the network/API call fails
     } finally {
-      setAccessToken(null);
-      setRefreshToken(null);
-      setUser(null);
+      isLoggingOutRef.current = false;
       setIsLoading(false);
     }
   }, [accessToken, refreshToken]);
