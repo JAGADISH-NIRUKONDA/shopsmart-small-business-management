@@ -8,7 +8,7 @@ import {
   EmployeeRole,
   type EmployeeRoleType,
 } from "../models/Employee.js";
-import { UserRole } from "../models/User.js";
+import { User, UserRole } from "../models/User.js";
 
 const objectIdSchema = z
   .string()
@@ -43,6 +43,12 @@ const updateEmployeeSchema = createEmployeeSchema
 
 const updateEmployeeStatusSchema = z.object({
   isActive: z.boolean(),
+});
+
+const assignEmployeeRoleSchema = z.object({
+  role: z.enum(
+    Object.values(EmployeeRole) as [EmployeeRoleType, ...EmployeeRoleType[]]
+  ),
 });
 
 function isDuplicateKeyError(error: unknown): boolean {
@@ -354,6 +360,70 @@ employeesRouter.patch(
           ? "Employee activated"
           : "Employee deactivated",
         employee,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+employeesRouter.patch(
+  "/:id/role",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const id = String(request.params.id ?? "").trim();
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        response.status(400).json({ error: "Invalid employee id" });
+        return;
+      }
+
+      const parsed = assignEmployeeRoleSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const employee = await Employee.findOneAndUpdate(
+        { _id: id, shopId },
+        { $set: { role: parsed.data.role } },
+        { new: true, runValidators: true }
+      ).lean();
+
+      if (!employee) {
+        response.status(404).json({ error: "Employee not found" });
+        return;
+      }
+
+      let syncedUser = false;
+      if (employee.userId) {
+        const updatedUser = await User.findOneAndUpdate(
+          { _id: employee.userId, shopId },
+          { $set: { role: parsed.data.role } },
+          { new: true }
+        ).lean();
+        syncedUser = Boolean(updatedUser);
+      }
+
+      response.status(200).json({
+        message: "Employee role updated",
+        employee,
+        syncedUser,
       });
     } catch (error) {
       next(error);

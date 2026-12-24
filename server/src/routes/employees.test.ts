@@ -7,7 +7,7 @@ import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { errorHandler } from "../middleware/errorHandler.js";
 import { Employee, EmployeeRole } from "../models/Employee.js";
-import { UserRole } from "../models/User.js";
+import { User, UserRole } from "../models/User.js";
 import employeesRouter from "./employees.js";
 
 const TEST_SECRET = "test-jwt-secret";
@@ -16,6 +16,7 @@ const originalCountDocuments = Employee.countDocuments;
 const originalFindOne = Employee.findOne;
 const originalFindOneAndUpdate = Employee.findOneAndUpdate;
 const originalCreate = Employee.create;
+const originalUserFindOneAndUpdate = User.findOneAndUpdate;
 const originalJwtSecret = process.env.JWT_SECRET;
 
 function createApp() {
@@ -43,6 +44,7 @@ afterEach(() => {
   Employee.findOne = originalFindOne;
   Employee.findOneAndUpdate = originalFindOneAndUpdate;
   Employee.create = originalCreate;
+  User.findOneAndUpdate = originalUserFindOneAndUpdate;
   if (originalJwtSecret === undefined) {
     delete process.env.JWT_SECRET;
   } else {
@@ -414,6 +416,65 @@ describe("PATCH /api/employees/:id/status", () => {
       assert.equal(activate.status, 200);
       assert.equal(actBody.message, "Employee activated");
       assert.equal(actBody.employee.isActive, true);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("PATCH /api/employees/:id/role", () => {
+  it("updates employee role and syncs linked user account", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+    const userId = new mongoose.Types.ObjectId().toString();
+    let capturedUserUpdate: Record<string, unknown> | undefined;
+
+    Employee.findOneAndUpdate = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        userId,
+        role: EmployeeRole.PURCHASE_MANAGER,
+      }),
+    })) as unknown as typeof Employee.findOneAndUpdate;
+
+    User.findOneAndUpdate = ((
+      _filter: Record<string, unknown>,
+      update: Record<string, unknown>
+    ) => {
+      capturedUserUpdate = update;
+      return {
+        lean: async () => ({ _id: userId, shopId, role: EmployeeRole.PURCHASE_MANAGER }),
+      };
+    }) as unknown as typeof User.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/role`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ role: EmployeeRole.PURCHASE_MANAGER }),
+        }
+      );
+      const body = (await res.json()) as {
+        syncedUser: boolean;
+        employee: { role: string };
+      };
+      assert.equal(res.status, 200);
+      assert.equal(body.employee.role, EmployeeRole.PURCHASE_MANAGER);
+      assert.equal(body.syncedUser, true);
+      assert.deepEqual(capturedUserUpdate, {
+        $set: { role: EmployeeRole.PURCHASE_MANAGER },
+      });
     } finally {
       server.close();
     }
