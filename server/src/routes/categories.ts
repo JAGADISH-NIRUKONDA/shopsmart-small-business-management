@@ -44,6 +44,45 @@ const categoriesRouter = Router();
 
 categoriesRouter.use(authenticateJwt);
 
+categoriesRouter.get(
+  "/",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const filter: Record<string, unknown> = { shopId };
+      if (request.query.isActive === "true" || request.query.isActive === "false") {
+        filter.isActive = request.query.isActive === "true";
+      }
+
+      if (typeof request.query.parentId === "string") {
+        const parentId = request.query.parentId.trim();
+        if (parentId === "null") {
+          filter.parentId = null;
+        } else if (mongoose.Types.ObjectId.isValid(parentId)) {
+          filter.parentId = parentId;
+        } else {
+          response.status(400).json({ error: "Invalid parentId" });
+          return;
+        }
+      }
+
+      const categories = await Category.find(filter).sort({ name: 1 }).lean();
+      response.status(200).json({ categories });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
 categoriesRouter.post(
   "/",
   async (request: Request, response: Response, next: NextFunction) => {
