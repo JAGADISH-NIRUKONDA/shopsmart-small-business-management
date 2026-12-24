@@ -13,6 +13,7 @@ import productsRouter from "./products.js";
 const TEST_SECRET = "test-jwt-secret";
 const originalFind = Product.find;
 const originalFindOne = Product.findOne;
+const originalFindOneAndUpdate = Product.findOneAndUpdate;
 const originalCreate = Product.create;
 const originalJwtSecret = process.env.JWT_SECRET;
 
@@ -34,6 +35,7 @@ function makeToken(shopId: string) {
 afterEach(() => {
   Product.find = originalFind;
   Product.findOne = originalFindOne;
+  Product.findOneAndUpdate = originalFindOneAndUpdate;
   Product.create = originalCreate;
   if (originalJwtSecret === undefined) {
     delete process.env.JWT_SECRET;
@@ -281,6 +283,126 @@ describe("GET /api/products/:id", () => {
       const res = await fetch(
         `http://127.0.0.1:${port}/api/products/${productId}`,
         { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      assert.equal(res.status, 404);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("PATCH /api/products/:id", () => {
+  it("updates a product scoped to authenticated user's shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+    let capturedUpdate: Record<string, unknown> | undefined;
+
+    Product.findOneAndUpdate = ((
+      filter: Record<string, unknown>,
+      update: Record<string, unknown>
+    ) => {
+      capturedFilter = filter;
+      capturedUpdate = update;
+      return {
+        lean: async () => ({
+          _id: productId,
+          shopId,
+          name: "Updated Mouse",
+          sku: "WM-002",
+          price: 39.99,
+        }),
+      };
+    }) as unknown as typeof Product.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/${productId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({
+            name: "Updated Mouse",
+            sku: "wm-002",
+            price: 39.99,
+          }),
+        }
+      );
+      const body = (await res.json()) as { product: Record<string, unknown> };
+
+      assert.equal(res.status, 200);
+      assert.deepEqual(capturedFilter, {
+        _id: productId,
+        shopId,
+        isArchived: false,
+      });
+      assert.deepEqual(capturedUpdate, {
+        $set: { name: "Updated Mouse", sku: "WM-002", price: 39.99 },
+      });
+      assert.equal(body.product.sku, "WM-002");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects empty update payload with 400", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/${productId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({}),
+        }
+      );
+      assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 404 when product is not found", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+
+    Product.findOneAndUpdate = (() => ({
+      lean: async () => null,
+    })) as unknown as typeof Product.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/${productId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ price: 25 }),
+        }
       );
       assert.equal(res.status, 404);
     } finally {
