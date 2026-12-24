@@ -410,3 +410,108 @@ describe("PATCH /api/products/:id", () => {
     }
   });
 });
+
+describe("DELETE /api/products/:id", () => {
+  it("archives a product scoped to authenticated user's shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+    let capturedUpdate: { $set?: Record<string, unknown> } | undefined;
+
+    Product.findOneAndUpdate = ((
+      filter: Record<string, unknown>,
+      update: { $set?: Record<string, unknown> }
+    ) => {
+      capturedFilter = filter;
+      capturedUpdate = update;
+      return {
+        lean: async () => ({
+          _id: productId,
+          shopId,
+          isArchived: true,
+          isActive: false,
+        }),
+      };
+    }) as unknown as typeof Product.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/${productId}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${makeToken(shopId)}` },
+        }
+      );
+      const body = (await res.json()) as {
+        message: string;
+        product: Record<string, unknown>;
+      };
+
+      assert.equal(res.status, 200);
+      assert.equal(body.message, "Product archived");
+      assert.deepEqual(capturedFilter, {
+        _id: productId,
+        shopId,
+        isArchived: false,
+      });
+      assert.equal(capturedUpdate?.$set?.isArchived, true);
+      assert.equal(capturedUpdate?.$set?.isActive, false);
+      assert.ok(capturedUpdate?.$set?.archivedAt instanceof Date);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 400 for invalid product id", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/bad-id`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${makeToken(shopId)}` },
+        }
+      );
+      assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 404 when product is not found or already archived", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+
+    Product.findOneAndUpdate = (() => ({
+      lean: async () => null,
+    })) as unknown as typeof Product.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/${productId}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${makeToken(shopId)}` },
+        }
+      );
+      assert.equal(res.status, 404);
+    } finally {
+      server.close();
+    }
+  });
+});
