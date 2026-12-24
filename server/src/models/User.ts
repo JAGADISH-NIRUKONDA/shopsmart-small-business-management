@@ -4,6 +4,11 @@ export const UserRole = {
   SUPER_ADMIN: "SUPER_ADMIN",
   SHOP_OWNER: "SHOP_OWNER",
   EMPLOYEE: "EMPLOYEE",
+  CASHIER: "CASHIER",
+  INVENTORY_MANAGER: "INVENTORY_MANAGER",
+  SALES_MANAGER: "SALES_MANAGER",
+  PURCHASE_MANAGER: "PURCHASE_MANAGER",
+  ACCOUNTANT: "ACCOUNTANT",
   CUSTOMER: "CUSTOMER",
 } as const;
 
@@ -15,6 +20,7 @@ export interface IUser extends Document {
   passwordHash: string;
   phone?: string;
   role: UserRoleType;
+  permissions: string[];
   shopId?: Types.ObjectId;
   isActive: boolean;
   isEmailVerified: boolean;
@@ -61,6 +67,10 @@ const userSchema = new Schema<IUser>(
         values: Object.values(UserRole),
         message: "Invalid user role",
       },
+    },
+    permissions: {
+      type: [String],
+      default: [],
     },
     shopId: {
       type: Schema.Types.ObjectId,
