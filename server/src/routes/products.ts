@@ -4,6 +4,7 @@ import { z } from "zod";
 import { authenticateJwt } from "../middleware/auth.js";
 import { Product } from "../models/Product.js";
 import { UserRole } from "../models/User.js";
+import { generateSku, normalizeSku } from "../utils/sku.js";
 
 const objectIdSchema = z
   .string()
@@ -13,7 +14,7 @@ const objectIdSchema = z
 const createProductSchema = z.object({
   shopId: objectIdSchema.optional(),
   name: z.string().trim().min(1, "Product name is required"),
-  sku: z.string().trim().min(1, "SKU is required"),
+  sku: z.string().trim().min(1, "SKU is required").optional(),
   barcode: z.string().trim().min(1).optional(),
   description: z.string().trim().optional(),
   categoryId: objectIdSchema.optional(),
@@ -283,7 +284,9 @@ productsRouter.post(
         return;
       }
 
-      const normalizedSku = parsed.data.sku.toUpperCase();
+      const normalizedSku = parsed.data.sku
+        ? normalizeSku(parsed.data.sku)
+        : generateSku(parsed.data.name);
       const existing = await Product.findOne({
         shopId,
         sku: normalizedSku,

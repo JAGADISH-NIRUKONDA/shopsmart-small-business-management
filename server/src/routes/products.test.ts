@@ -109,6 +109,46 @@ describe("POST /api/products", () => {
     }
   });
 
+  it("auto-generates SKU when omitted", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    let capturedData: Record<string, unknown> | undefined;
+
+    Product.findOne = (() => ({
+      lean: async () => null,
+    })) as unknown as typeof Product.findOne;
+
+    Product.create = (async (data: Record<string, unknown>) => {
+      capturedData = data;
+      return {
+        toJSON: () => ({ _id: "prod-2", ...data }),
+      };
+    }) as unknown as typeof Product.create;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/products`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({
+          name: "Wireless Mouse",
+          price: 29.99,
+        }),
+      });
+
+      assert.equal(res.status, 201);
+      assert.match(String(capturedData?.sku ?? ""), /^WIRMOU-[A-F0-9]{6}$/);
+    } finally {
+      server.close();
+    }
+  });
+
   it("rejects duplicate SKU with 409", async () => {
     process.env.JWT_SECRET = TEST_SECRET;
     const shopId = new mongoose.Types.ObjectId().toString();
