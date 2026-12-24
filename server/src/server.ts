@@ -2,8 +2,12 @@ import "dotenv/config";
 import path from "node:path";
 import express from "express";
 import { connectDatabase } from "./config/database";
+import { SUBSCRIPTION_PLAN_LIST } from "./config/subscription-plans";
+import { authenticateJwt, requireRole } from "./middleware/auth";
 import { errorHandler } from "./middleware/errorHandler";
+import { UserRole } from "./models/User";
 import authRouter from "./routes/auth";
+import subscriptionsRouter from "./routes/admin/subscriptions.js";
 import brandsRouter from "./routes/brands";
 import categoriesRouter from "./routes/categories";
 import healthRouter from "./routes/health";
@@ -38,10 +42,19 @@ app.use(express.json({ limit: "10mb" }));
 app.use("/uploads", express.static(path.resolve("uploads")));
 app.use("/api/health", healthRouter);
 app.use("/api/auth", authRouter);
+app.use("/api/admin/subscriptions", subscriptionsRouter);
 app.use("/api/brands", brandsRouter);
 app.use("/api/categories", categoriesRouter);
 app.use("/api/inventory", inventoryRouter);
 app.use("/api/products", productsRouter);
+app.get(
+  "/api/admin/subscription-plans",
+  authenticateJwt,
+  requireRole(UserRole.SUPER_ADMIN),
+  (_request, response) => {
+    response.status(200).json({ plans: SUBSCRIPTION_PLAN_LIST });
+  }
+);
 
 app.use((_request, response) => {
   response.status(404).json({ error: "Route not found" });
