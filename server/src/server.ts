@@ -7,6 +7,7 @@ import authRouter from "./routes/auth";
 import brandsRouter from "./routes/brands";
 import categoriesRouter from "./routes/categories";
 import healthRouter from "./routes/health";
+import inventoryRouter from "./routes/inventory";
 import productsRouter from "./routes/products";
 
 const app = express();
@@ -39,6 +40,7 @@ app.use("/api/health", healthRouter);
 app.use("/api/auth", authRouter);
 app.use("/api/brands", brandsRouter);
 app.use("/api/categories", categoriesRouter);
+app.use("/api/inventory", inventoryRouter);
 app.use("/api/products", productsRouter);
 
 app.use((_request, response) => {
