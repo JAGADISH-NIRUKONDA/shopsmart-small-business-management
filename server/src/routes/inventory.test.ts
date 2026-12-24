@@ -15,6 +15,7 @@ import inventoryRouter from "./inventory.js";
 const TEST_SECRET = "test-jwt-secret";
 const originalInvFind = Inventory.find;
 const originalInvFindOne = Inventory.findOne;
+const originalInvFindOneAndUpdate = Inventory.findOneAndUpdate;
 const originalInvCreate = Inventory.create;
 const originalProductFindOne = Product.findOne;
 const originalMovementCreate = StockMovement.create;
@@ -42,6 +43,7 @@ function makeToken(shopId: string) {
 afterEach(() => {
   Inventory.find = originalInvFind;
   Inventory.findOne = originalInvFindOne;
+  Inventory.findOneAndUpdate = originalInvFindOneAndUpdate;
   Inventory.create = originalInvCreate;
   Product.findOne = originalProductFindOne;
   StockMovement.create = originalMovementCreate;
@@ -194,6 +196,87 @@ describe("POST /api/inventory/initial", () => {
       assert.equal(res.status, 200);
       assert.deepEqual(capturedFilter, { shopId });
       assert.equal(body.inventory.length, 1);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("POST /api/inventory/adjust", () => {
+  it("adjusts stock quantity and logs movement", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+    const invId = new mongoose.Types.ObjectId();
+    let capturedMovement: Record<string, unknown> | undefined;
+
+    Inventory.findOne = (() => ({
+      lean: async () => ({ _id: invId, shopId, productId, quantity: 20 }),
+    })) as unknown as typeof Inventory.findOne;
+
+    Inventory.findOneAndUpdate = (() => ({
+      lean: async () => ({ _id: invId, shopId, productId, quantity: 15 }),
+    })) as unknown as typeof Inventory.findOneAndUpdate;
+
+    StockMovement.create = (async (data: Record<string, unknown>) => {
+      capturedMovement = data;
+      return { toJSON: () => ({ _id: "mov-2", ...data }) };
+    }) as unknown as typeof StockMovement.create;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/inventory/adjust`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({
+          productId,
+          quantityChange: -5,
+          type: StockMovementType.DAMAGE,
+          reason: "Broken box",
+        }),
+      });
+      const body = (await res.json()) as {
+        inventory: { quantity: number };
+      };
+      assert.equal(res.status, 200);
+      assert.equal(body.inventory.quantity, 15);
+      assert.equal(capturedMovement?.previousQuantity, 20);
+      assert.equal(capturedMovement?.newQuantity, 15);
+      assert.equal(capturedMovement?.type, StockMovementType.DAMAGE);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects adjustment that would result in negative stock", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+
+    Inventory.findOne = (() => ({
+      lean: async () => ({ _id: new mongoose.Types.ObjectId(), shopId, quantity: 3 }),
+    })) as unknown as typeof Inventory.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/inventory/adjust`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({ productId, quantityChange: -5 }),
+      });
+      assert.equal(res.status, 400);
     } finally {
       server.close();
     }
