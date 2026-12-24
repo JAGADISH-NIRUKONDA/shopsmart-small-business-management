@@ -1,9 +1,9 @@
 import bcrypt from "bcryptjs";
 import { Router, type NextFunction, type Request, type Response } from "express";
-import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { z } from "zod";
 import { User, UserRole } from "../models/User.js";
+import { signAccessToken } from "../utils/jwt.js";
 
 const registerSchema = z.object({
   name: z.string().trim().min(1, "Name is required"),
@@ -113,23 +113,11 @@ authRouter.post(
         return;
       }
 
-      const jwtSecret = process.env.JWT_SECRET;
-      if (!jwtSecret) {
-        throw new Error("JWT_SECRET is not configured");
-      }
-
-      const token = jwt.sign(
-        {
-          userId: user._id.toString(),
-          role: user.role,
-          ...(user.shopId ? { shopId: user.shopId.toString() } : {}),
-        },
-        jwtSecret,
-        {
-          expiresIn: (process.env.JWT_EXPIRES_IN ??
-            "1d") as jwt.SignOptions["expiresIn"],
-        }
-      );
+      const token = signAccessToken({
+        userId: user._id.toString(),
+        role: user.role,
+        ...(user.shopId ? { shopId: user.shopId.toString() } : {}),
+      });
 
       response.status(200).json({
         token,
