@@ -6,6 +6,7 @@ import express from "express";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { errorHandler } from "../middleware/errorHandler.js";
+import { Brand } from "../models/Brand.js";
 import { Category } from "../models/Category.js";
 import { Product } from "../models/Product.js";
 import { UserRole } from "../models/User.js";
@@ -13,6 +14,7 @@ import productsRouter from "./products.js";
 
 const TEST_SECRET = "test-jwt-secret";
 const originalFind = Product.find;
+const originalBrandFindOne = Brand.findOne;
 const originalCategoryFindOne = Category.findOne;
 const originalCountDocuments = Product.countDocuments;
 const originalFindOne = Product.findOne;
@@ -37,6 +39,7 @@ function makeToken(shopId: string) {
 
 afterEach(() => {
   Product.find = originalFind;
+  Brand.findOne = originalBrandFindOne;
   Category.findOne = originalCategoryFindOne;
   Product.countDocuments = originalCountDocuments;
   Product.findOne = originalFindOne;
@@ -249,6 +252,34 @@ describe("POST /api/products", () => {
           Authorization: `Bearer ${makeToken(shopId)}`,
         },
         body: JSON.stringify({ name: "Cable", price: 10, categoryId }),
+      });
+      assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 400 when brandId does not exist in shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const brandId = new mongoose.Types.ObjectId().toString();
+
+    Brand.findOne = (() => ({
+      lean: async () => null,
+    })) as unknown as typeof Brand.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/products`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({ name: "Cable", price: 10, brandId }),
       });
       assert.equal(res.status, 400);
     } finally {

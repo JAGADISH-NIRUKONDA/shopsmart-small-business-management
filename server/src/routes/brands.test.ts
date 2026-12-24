@@ -7,11 +7,13 @@ import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { errorHandler } from "../middleware/errorHandler.js";
 import { Brand, toBrandSlug } from "../models/Brand.js";
+import { Product } from "../models/Product.js";
 import { UserRole } from "../models/User.js";
 import brandsRouter from "./brands.js";
 
 const TEST_SECRET = "test-jwt-secret";
 const originalFind = Brand.find;
+const originalProductFind = Product.find;
 const originalFindOne = Brand.findOne;
 const originalFindOneAndUpdate = Brand.findOneAndUpdate;
 const originalCreate = Brand.create;
@@ -38,6 +40,7 @@ function makeToken(shopId: string) {
 
 afterEach(() => {
   Brand.find = originalFind;
+  Product.find = originalProductFind;
   Brand.findOne = originalFindOne;
   Brand.findOneAndUpdate = originalFindOneAndUpdate;
   Brand.create = originalCreate;
@@ -183,6 +186,47 @@ describe("Brand model & API", () => {
         }
       );
       assert.equal(missing.status, 404);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("lists non-archived products belonging to brand", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const brandId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+
+    Brand.findOne = (() => ({
+      lean: async () => ({ _id: brandId, shopId, name: "Sony" }),
+    })) as unknown as typeof Brand.findOne;
+
+    Product.find = ((filter: Record<string, unknown>) => {
+      capturedFilter = filter;
+      return {
+        sort: () => ({
+          lean: async () => [{ _id: "prod-1", name: "Headphones", brandId }],
+        }),
+      };
+    }) as unknown as typeof Product.find;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/brands/${brandId}/products`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      const body = (await res.json()) as { products: Array<Record<string, unknown>> };
+      assert.equal(res.status, 200);
+      assert.deepEqual(capturedFilter, {
+        shopId,
+        brandId,
+        isArchived: false,
+      });
+      assert.equal(body.products.length, 1);
     } finally {
       server.close();
     }
