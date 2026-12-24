@@ -18,12 +18,16 @@ export interface IUser extends Document {
   shopId?: Types.ObjectId;
   isActive: boolean;
   isEmailVerified: boolean;
+  passwordResetTokenHash?: string;
+  passwordResetExpiresAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
 
 function stripPasswordHash(_doc: unknown, ret: Record<string, unknown>): Record<string, unknown> {
   delete ret.passwordHash;
+  delete ret.passwordResetTokenHash;
+  delete ret.passwordResetExpiresAt;
   return ret;
 }
 
@@ -75,6 +79,14 @@ const userSchema = new Schema<IUser>(
     isEmailVerified: {
       type: Boolean,
       default: false,
+    },
+    passwordResetTokenHash: {
+      type: String,
+      select: false,
+    },
+    passwordResetExpiresAt: {
+      type: Date,
+      select: false,
     },
   },
   {
