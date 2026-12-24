@@ -4,6 +4,7 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import mongoose from "mongoose";
 import { z } from "zod";
 import { authenticateJwt, type AuthenticatedRequest } from "../middleware/auth.js";
+import { authRateLimiter } from "../middleware/rateLimit.js";
 import { RefreshToken } from "../models/RefreshToken.js";
 import { User, UserRole } from "../models/User.js";
 import { signAccessToken } from "../utils/jwt.js";
@@ -70,6 +71,7 @@ const authRouter = Router();
 
 authRouter.post(
   "/register",
+  authRateLimiter,
   async (request: Request, response: Response, next: NextFunction) => {
     try {
       const parsed = registerSchema.safeParse(request.body);
@@ -124,6 +126,7 @@ authRouter.post(
 
 authRouter.post(
   "/login",
+  authRateLimiter,
   async (request: Request, response: Response, next: NextFunction) => {
     try {
       const parsed = loginSchema.safeParse(request.body);
@@ -289,6 +292,7 @@ authRouter.post(
 
 authRouter.post(
   "/forgot-password",
+  authRateLimiter,
   async (request: Request, response: Response, next: NextFunction) => {
     try {
       const parsed = forgotPasswordSchema.safeParse(request.body);

@@ -23,8 +23,13 @@ export function createRateLimiter(
   const store = new Map<string, RateLimitEntry>();
 
   return (request: Request, response: Response, next: NextFunction): void => {
-    const key =
-      request.ip || request.socket?.remoteAddress || "unknown-client";
+    let key = "unknown-client";
+    try {
+      key =
+        request.ip || request.socket?.remoteAddress || "unknown-client";
+    } catch {
+      key = request.socket?.remoteAddress || "unknown-client";
+    }
     const now = Date.now();
     const existing = store.get(key);
 
