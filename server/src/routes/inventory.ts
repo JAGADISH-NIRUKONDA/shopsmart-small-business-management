@@ -1,0 +1,158 @@
+import { Router, type NextFunction, type Request, type Response } from "express";
+import mongoose from "mongoose";
+import { z } from "zod";
+import { authenticateJwt } from "../middleware/auth.js";
+import { Inventory } from "../models/Inventory.js";
+import { Product } from "../models/Product.js";
+import { StockMovement, StockMovementType } from "../models/StockMovement.js";
+import { UserRole } from "../models/User.js";
+
+const objectIdSchema = z
+  .string()
+  .trim()
+  .refine((value) => mongoose.Types.ObjectId.isValid(value), "Invalid ObjectId");
+
+const initialStockSchema = z.object({
+  shopId: objectIdSchema.optional(),
+  productId: objectIdSchema,
+  quantity: z.number().finite().min(0, "Quantity cannot be negative"),
+  reorderLevel: z.number().finite().min(0).optional(),
+  location: z.string().trim().optional(),
+});
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === 11000
+  );
+}
+
+function resolveShopId(
+  request: Request,
+  overrideShopId?: string
+): string | undefined {
+  const shopId =
+    request.user?.role === UserRole.SUPER_ADMIN
+      ? overrideShopId ?? request.user.shopId
+      : request.user?.shopId;
+
+  return shopId && mongoose.Types.ObjectId.isValid(shopId) ? shopId : undefined;
+}
+
+const inventoryRouter = Router();
+
+inventoryRouter.use(authenticateJwt);
+
+inventoryRouter.get(
+  "/",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const items = await Inventory.find({ shopId })
+        .sort({ updatedAt: -1 })
+        .lean();
+
+      response.status(200).json({ inventory: items });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+inventoryRouter.post(
+  "/initial",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const parsed = initialStockSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const shopId = resolveShopId(request, parsed.data.shopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const product = await Product.findOne({
+        _id: parsed.data.productId,
+        shopId,
+        isArchived: false,
+      }).lean();
+
+      if (!product) {
+        response.status(404).json({ error: "Product not found in this shop" });
+        return;
+      }
+
+      const existing = await Inventory.findOne({
+        shopId,
+        productId: parsed.data.productId,
+      }).lean();
+
+      if (existing) {
+        response
+          .status(409)
+          .json({ error: "Inventory already initialized for this product" });
+        return;
+      }
+
+      const inventory = await Inventory.create({
+        shopId,
+        productId: parsed.data.productId,
+        quantity: parsed.data.quantity,
+        reorderLevel: parsed.data.reorderLevel ?? product.lowStockThreshold ?? 10,
+        location: parsed.data.location ?? "",
+        lastRestockedAt: parsed.data.quantity > 0 ? new Date() : null,
+      });
+
+      const movement = await StockMovement.create({
+        shopId,
+        productId: parsed.data.productId,
+        inventoryId: inventory._id,
+        type: StockMovementType.INITIAL,
+        quantityChange: parsed.data.quantity,
+        previousQuantity: 0,
+        newQuantity: parsed.data.quantity,
+        reason: "Initial stock setup",
+        ...(request.user?.userId &&
+        mongoose.Types.ObjectId.isValid(request.user.userId)
+          ? { performedBy: request.user.userId }
+          : {}),
+      });
+
+      response.status(201).json({
+        inventory: inventory.toJSON(),
+        movement: movement.toJSON(),
+      });
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        response
+          .status(409)
+          .json({ error: "Inventory already initialized for this product" });
+        return;
+      }
+      next(error);
+    }
+  }
+);
+
+export default inventoryRouter;
