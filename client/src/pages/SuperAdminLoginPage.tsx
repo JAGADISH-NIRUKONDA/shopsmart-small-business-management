@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AlertCircle, Eye, EyeOff, Loader2, ShieldCheck } from 'lucide-react';
 import { apiService, normalizeApiError } from '../services/api';
+import { validateLoginForm } from '../utils/loginValidation';
 
 interface LoginResponse {
   token: string;
@@ -23,27 +24,15 @@ export function SuperAdminLoginPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const validateForm = (): string | null => {
-    const trimmedEmail = email.trim();
-    if (!trimmedEmail) {
-      return 'Email address is required.';
-    }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      return 'Please enter a valid email address.';
-    }
-    if (!password) {
-      return 'Password is required.';
-    }
-    return null;
-  };
-
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setErrorMessage(null);
 
-    const validationError = validateForm();
-    if (validationError) {
-      setErrorMessage(validationError);
+    const validation = validateLoginForm(email, password);
+    if (!validation.isValid) {
+      setErrorMessage(
+        validation.errors.email ?? validation.errors.password ?? 'Invalid input.'
+      );
       return;
     }
 

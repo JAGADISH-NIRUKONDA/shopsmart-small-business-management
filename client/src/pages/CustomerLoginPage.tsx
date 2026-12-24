@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { AlertCircle, Eye, EyeOff, Loader2, ShoppingBag } from 'lucide-react';
+import { validateLoginForm } from '../utils/loginValidation';
 
 export function CustomerLoginPage() {
   const [email, setEmail] = useState('');
@@ -8,27 +9,15 @@ export function CustomerLoginPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const validateForm = (): string | null => {
-    const trimmedEmail = email.trim();
-    if (!trimmedEmail) {
-      return 'Email address is required.';
-    }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      return 'Please enter a valid email address.';
-    }
-    if (!password) {
-      return 'Password is required.';
-    }
-    return null;
-  };
-
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setErrorMessage(null);
 
-    const validationError = validateForm();
-    if (validationError) {
-      setErrorMessage(validationError);
+    const validation = validateLoginForm(email, password);
+    if (!validation.isValid) {
+      setErrorMessage(
+        validation.errors.email ?? validation.errors.password ?? 'Invalid input.'
+      );
       return;
     }
 
