@@ -2,8 +2,14 @@ import bcrypt from "bcryptjs";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import mongoose from "mongoose";
 import { z } from "zod";
+import { RefreshToken } from "../models/RefreshToken.js";
 import { User, UserRole } from "../models/User.js";
 import { signAccessToken } from "../utils/jwt.js";
+import {
+  generateRefreshToken,
+  getRefreshTokenExpiresAt,
+  hashRefreshToken,
+} from "../utils/refreshToken.js";
 
 const registerSchema = z.object({
   name: z.string().trim().min(1, "Name is required"),
@@ -25,6 +31,10 @@ const registerSchema = z.object({
 const loginSchema = z.object({
   email: z.string().trim().toLowerCase().email("Valid email is required"),
   password: z.string().min(1, "Password is required"),
+});
+
+const refreshSchema = z.object({
+  refreshToken: z.string().trim().min(1, "Refresh token is required"),
 });
 
 const authRouter = Router();
@@ -119,9 +129,85 @@ authRouter.post(
         ...(user.shopId ? { shopId: user.shopId.toString() } : {}),
       });
 
+      const refreshToken = generateRefreshToken();
+      await RefreshToken.create({
+        userId: user._id,
+        tokenHash: hashRefreshToken(refreshToken),
+        expiresAt: getRefreshTokenExpiresAt(),
+      });
+
       response.status(200).json({
         token,
+        refreshToken,
         user: user.toJSON(),
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+authRouter.post(
+  "/refresh",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const parsed = refreshSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const incomingHash = hashRefreshToken(parsed.data.refreshToken);
+      const storedToken = await RefreshToken.findOne({
+        tokenHash: incomingHash,
+      });
+
+      if (!storedToken) {
+        response.status(401).json({ error: "Invalid refresh token" });
+        return;
+      }
+
+      if (storedToken.revokedAt) {
+        response.status(401).json({ error: "Refresh token has been revoked" });
+        return;
+      }
+
+      if (storedToken.expiresAt <= new Date()) {
+        response.status(401).json({ error: "Refresh token has expired" });
+        return;
+      }
+
+      const user = await User.findById(storedToken.userId);
+      if (!user || !user.isActive) {
+        response.status(401).json({ error: "Invalid refresh token" });
+        return;
+      }
+
+      storedToken.revokedAt = new Date();
+      await storedToken.save();
+
+      const newRefreshToken = generateRefreshToken();
+      await RefreshToken.create({
+        userId: user._id,
+        tokenHash: hashRefreshToken(newRefreshToken),
+        expiresAt: getRefreshTokenExpiresAt(),
+      });
+
+      const token = signAccessToken({
+        userId: user._id.toString(),
+        role: user.role,
+        ...(user.shopId ? { shopId: user.shopId.toString() } : {}),
+      });
+
+      response.status(200).json({
+        token,
+        refreshToken: newRefreshToken,
       });
     } catch (error) {
       next(error);
