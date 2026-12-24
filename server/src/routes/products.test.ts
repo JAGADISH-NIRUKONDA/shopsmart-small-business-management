@@ -1,0 +1,157 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, it } from "node:test";
+import express from "express";
+import jwt from "jsonwebtoken";
+import mongoose from "mongoose";
+import { errorHandler } from "../middleware/errorHandler.js";
+import { Product } from "../models/Product.js";
+import { UserRole } from "../models/User.js";
+import productsRouter from "./products.js";
+
+const TEST_SECRET = "test-jwt-secret";
+const originalFindOne = Product.findOne;
+const originalCreate = Product.create;
+const originalJwtSecret = process.env.JWT_SECRET;
+
+function createApp() {
+  const app = express();
+  app.use(express.json());
+  app.use("/api/products", productsRouter);
+  app.use(errorHandler);
+  return app;
+}
+
+function makeToken(shopId: string) {
+  return jwt.sign(
+    { userId: new mongoose.Types.ObjectId().toString(), role: UserRole.SHOP_OWNER, shopId },
+    TEST_SECRET
+  );
+}
+
+afterEach(() => {
+  Product.findOne = originalFindOne;
+  Product.create = originalCreate;
+  if (originalJwtSecret === undefined) {
+    delete process.env.JWT_SECRET;
+  } else {
+    process.env.JWT_SECRET = originalJwtSecret;
+  }
+});
+
+describe("POST /api/products", () => {
+  it("requires authentication", async () => {
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/products`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Mouse", sku: "MS-1", price: 10 }),
+      });
+      assert.equal(res.status, 401);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("creates a product scoped to authenticated user's shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    let capturedData: Record<string, unknown> | undefined;
+
+    Product.findOne = (() => ({
+      lean: async () => null,
+    })) as unknown as typeof Product.findOne;
+
+    Product.create = (async (data: Record<string, unknown>) => {
+      capturedData = data;
+      return {
+        toJSON: () => ({ _id: "prod-1", ...data }),
+      };
+    }) as unknown as typeof Product.create;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/products`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({
+          name: "Wireless Mouse",
+          sku: "wm-001",
+          price: 29.99,
+          shopId: new mongoose.Types.ObjectId().toString(),
+        }),
+      });
+      const body = (await res.json()) as { product: Record<string, unknown> };
+
+      assert.equal(res.status, 201);
+      assert.equal(capturedData?.shopId, shopId);
+      assert.equal(capturedData?.sku, "WM-001");
+      assert.equal(body.product.name, "Wireless Mouse");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects duplicate SKU with 409", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+
+    Product.findOne = (() => ({
+      lean: async () => ({ _id: "existing" }),
+    })) as unknown as typeof Product.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/products`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({ name: "Mouse", sku: "WM-001", price: 10 }),
+      });
+
+      assert.equal(res.status, 409);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 400 for invalid payload", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/products`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({ name: "", sku: "", price: -5 }),
+      });
+
+      assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+});

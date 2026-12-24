@@ -1,0 +1,110 @@
+import { Router, type NextFunction, type Request, type Response } from "express";
+import mongoose from "mongoose";
+import { z } from "zod";
+import { authenticateJwt } from "../middleware/auth.js";
+import { Product } from "../models/Product.js";
+import { UserRole } from "../models/User.js";
+
+const objectIdSchema = z
+  .string()
+  .trim()
+  .refine((value) => mongoose.Types.ObjectId.isValid(value), "Invalid ObjectId");
+
+const createProductSchema = z.object({
+  shopId: objectIdSchema.optional(),
+  name: z.string().trim().min(1, "Product name is required"),
+  sku: z.string().trim().min(1, "SKU is required"),
+  barcode: z.string().trim().min(1).optional(),
+  description: z.string().trim().optional(),
+  categoryId: objectIdSchema.optional(),
+  brandId: objectIdSchema.optional(),
+  price: z.number().finite().min(0, "Price cannot be negative"),
+  costPrice: z.number().finite().min(0, "Cost price cannot be negative").optional(),
+  taxRate: z
+    .number()
+    .finite()
+    .min(0, "Tax rate cannot be negative")
+    .max(100, "Tax rate cannot exceed 100")
+    .optional(),
+  unit: z.string().trim().min(1).optional(),
+  images: z.array(z.string().trim().min(1)).optional(),
+  lowStockThreshold: z
+    .number()
+    .finite()
+    .min(0, "Low stock threshold cannot be negative")
+    .optional(),
+  isActive: z.boolean().optional(),
+});
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === 11000
+  );
+}
+
+const productsRouter = Router();
+
+productsRouter.use(authenticateJwt);
+
+productsRouter.post(
+  "/",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const parsed = createProductSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const shopId =
+        request.user?.role === UserRole.SUPER_ADMIN
+          ? parsed.data.shopId ?? request.user.shopId
+          : request.user?.shopId;
+
+      if (!shopId || !mongoose.Types.ObjectId.isValid(shopId)) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const normalizedSku = parsed.data.sku.toUpperCase();
+      const existing = await Product.findOne({
+        shopId,
+        sku: normalizedSku,
+      }).lean();
+
+      if (existing) {
+        response
+          .status(409)
+          .json({ error: "Product with this SKU already exists" });
+        return;
+      }
+
+      const product = await Product.create({
+        ...parsed.data,
+        shopId,
+        sku: normalizedSku,
+      });
+
+      response.status(201).json({ product: product.toJSON() });
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        response
+          .status(409)
+          .json({ error: "Product with this SKU or barcode already exists" });
+        return;
+      }
+      next(error);
+    }
+  }
+);
+
+export default productsRouter;
