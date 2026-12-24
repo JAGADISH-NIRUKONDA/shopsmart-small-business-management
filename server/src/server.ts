@@ -2,6 +2,7 @@ import "dotenv/config";
 import express from "express";
 import { connectDatabase } from "./config/database";
 import { errorHandler } from "./middleware/errorHandler";
+import authRouter from "./routes/auth";
 import healthRouter from "./routes/health";
 
 const app = express();
@@ -30,6 +31,7 @@ app.use((request, response, next) => {
 
 app.use(express.json());
 app.use("/api/health", healthRouter);
+app.use("/api/auth", authRouter);
 
 app.use((_request, response) => {
   response.status(404).json({ error: "Route not found" });
