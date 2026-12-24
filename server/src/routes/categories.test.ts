@@ -13,6 +13,7 @@ import categoriesRouter from "./categories.js";
 const TEST_SECRET = "test-jwt-secret";
 const originalFind = Category.find;
 const originalFindOne = Category.findOne;
+const originalFindOneAndUpdate = Category.findOneAndUpdate;
 const originalCreate = Category.create;
 const originalJwtSecret = process.env.JWT_SECRET;
 
@@ -38,6 +39,7 @@ function makeToken(shopId: string) {
 afterEach(() => {
   Category.find = originalFind;
   Category.findOne = originalFindOne;
+  Category.findOneAndUpdate = originalFindOneAndUpdate;
   Category.create = originalCreate;
   if (originalJwtSecret === undefined) {
     delete process.env.JWT_SECRET;
@@ -210,6 +212,117 @@ describe("GET /api/categories", () => {
         { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
       );
       assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("PATCH /api/categories/:id", () => {
+  it("updates a category scoped to authenticated user's shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const categoryId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+    let capturedUpdate: Record<string, unknown> | undefined;
+
+    Category.findOneAndUpdate = ((
+      filter: Record<string, unknown>,
+      update: Record<string, unknown>
+    ) => {
+      capturedFilter = filter;
+      capturedUpdate = update;
+      return {
+        lean: async () => ({
+          _id: categoryId,
+          shopId,
+          name: "Audio Gear",
+          slug: "audio-gear",
+        }),
+      };
+    }) as unknown as typeof Category.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/categories/${categoryId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ name: "Audio Gear", slug: "Audio Gear!" }),
+        }
+      );
+      const body = (await res.json()) as { category: Record<string, unknown> };
+
+      assert.equal(res.status, 200);
+      assert.deepEqual(capturedFilter, { _id: categoryId, shopId });
+      assert.deepEqual(capturedUpdate, {
+        $set: { name: "Audio Gear", slug: "audio-gear" },
+      });
+      assert.equal(body.category.slug, "audio-gear");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects self-parenting with 400", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const categoryId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/categories/${categoryId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ parentId: categoryId }),
+        }
+      );
+      assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 404 when category is not found", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const categoryId = new mongoose.Types.ObjectId().toString();
+
+    Category.findOneAndUpdate = (() => ({
+      lean: async () => null,
+    })) as unknown as typeof Category.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/categories/${categoryId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ isActive: false }),
+        }
+      );
+      assert.equal(res.status, 404);
     } finally {
       server.close();
     }

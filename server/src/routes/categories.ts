@@ -19,6 +19,13 @@ const createCategorySchema = z.object({
   isActive: z.boolean().optional(),
 });
 
+const updateCategorySchema = createCategorySchema
+  .omit({ shopId: true })
+  .partial()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: "At least one field is required to update",
+  });
+
 function isDuplicateKeyError(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -126,6 +133,79 @@ categoriesRouter.post(
       });
 
       response.status(201).json({ category: category.toJSON() });
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        response
+          .status(409)
+          .json({ error: "Category with this slug already exists" });
+        return;
+      }
+      next(error);
+    }
+  }
+);
+
+categoriesRouter.patch(
+  "/:id",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const id = String(request.params.id ?? "").trim();
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        response.status(400).json({ error: "Invalid category id" });
+        return;
+      }
+
+      const parsed = updateCategorySchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      if (parsed.data.parentId && parsed.data.parentId === id) {
+        response
+          .status(400)
+          .json({ error: "Category cannot be its own parent" });
+        return;
+      }
+
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const updates: Record<string, unknown> = { ...parsed.data };
+      if (parsed.data.slug !== undefined) {
+        const slug = toCategorySlug(parsed.data.slug);
+        if (!slug) {
+          response.status(400).json({ error: "Valid category slug is required" });
+          return;
+        }
+        updates.slug = slug;
+      }
+
+      const category = await Category.findOneAndUpdate(
+        { _id: id, shopId },
+        { $set: updates },
+        { new: true, runValidators: true }
+      ).lean();
+
+      if (!category) {
+        response.status(404).json({ error: "Category not found" });
+        return;
+      }
+
+      response.status(200).json({ category });
     } catch (error) {
       if (isDuplicateKeyError(error)) {
         response
