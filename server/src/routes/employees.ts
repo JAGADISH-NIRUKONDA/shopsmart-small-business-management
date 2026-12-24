@@ -34,6 +34,13 @@ const createEmployeeSchema = z.object({
   notes: z.string().trim().optional(),
 });
 
+const updateEmployeeSchema = createEmployeeSchema
+  .omit({ shopId: true })
+  .partial()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: "At least one field is required to update",
+  });
+
 function isDuplicateKeyError(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -219,6 +226,70 @@ employeesRouter.post(
       });
 
       response.status(201).json({ employee: employee.toJSON() });
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        response.status(409).json({
+          error: "Employee with this email or code already exists",
+        });
+        return;
+      }
+      next(error);
+    }
+  }
+);
+
+employeesRouter.patch(
+  "/:id",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const id = String(request.params.id ?? "").trim();
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        response.status(400).json({ error: "Invalid employee id" });
+        return;
+      }
+
+      const parsed = updateEmployeeSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const updates: Record<string, unknown> = { ...parsed.data };
+      if (parsed.data.employeeCode) {
+        updates.employeeCode = parsed.data.employeeCode.toUpperCase();
+      }
+      if (parsed.data.joiningDate) {
+        updates.joiningDate = new Date(parsed.data.joiningDate);
+      }
+
+      const employee = await Employee.findOneAndUpdate(
+        { _id: id, shopId },
+        { $set: updates },
+        { new: true, runValidators: true }
+      ).lean();
+
+      if (!employee) {
+        response.status(404).json({ error: "Employee not found" });
+        return;
+      }
+
+      response.status(200).json({ employee });
     } catch (error) {
       if (isDuplicateKeyError(error)) {
         response.status(409).json({

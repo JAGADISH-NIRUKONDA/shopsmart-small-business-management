@@ -14,6 +14,7 @@ const TEST_SECRET = "test-jwt-secret";
 const originalFind = Employee.find;
 const originalCountDocuments = Employee.countDocuments;
 const originalFindOne = Employee.findOne;
+const originalFindOneAndUpdate = Employee.findOneAndUpdate;
 const originalCreate = Employee.create;
 const originalJwtSecret = process.env.JWT_SECRET;
 
@@ -40,6 +41,7 @@ afterEach(() => {
   Employee.find = originalFind;
   Employee.countDocuments = originalCountDocuments;
   Employee.findOne = originalFindOne;
+  Employee.findOneAndUpdate = originalFindOneAndUpdate;
   Employee.create = originalCreate;
   if (originalJwtSecret === undefined) {
     delete process.env.JWT_SECRET;
@@ -257,6 +259,94 @@ describe("GET /api/employees/:id", () => {
       const missing = await fetch(
         `http://127.0.0.1:${port}/api/employees/${missingId}`,
         { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      assert.equal(missing.status, 404);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("PATCH /api/employees/:id", () => {
+  it("updates an employee scoped to shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+    let capturedUpdate: Record<string, unknown> | undefined;
+
+    Employee.findOneAndUpdate = ((
+      filter: Record<string, unknown>,
+      update: Record<string, unknown>
+    ) => {
+      capturedFilter = filter;
+      capturedUpdate = update;
+      return {
+        lean: async () => ({ _id: employeeId, shopId, designation: "Lead Accountant" }),
+      };
+    }) as unknown as typeof Employee.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ designation: "Lead Accountant", salary: 55000 }),
+        }
+      );
+      assert.equal(res.status, 200);
+      assert.deepEqual(capturedFilter, { _id: employeeId, shopId });
+      assert.deepEqual(capturedUpdate, {
+        $set: { designation: "Lead Accountant", salary: 55000 },
+      });
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects empty update payload with 400 and returns 404 when missing", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+
+    Employee.findOneAndUpdate = (() => ({ lean: async () => null })) as unknown as typeof Employee.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const empty = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({}),
+        }
+      );
+      assert.equal(empty.status, 400);
+
+      const missing = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ phone: "9876543210" }),
+        }
       );
       assert.equal(missing.status, 404);
     } finally {
