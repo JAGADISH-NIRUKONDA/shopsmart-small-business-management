@@ -47,6 +47,11 @@ const forgotPasswordSchema = z.object({
   email: z.string().trim().toLowerCase().email("Valid email is required"),
 });
 
+const resetPasswordSchema = z.object({
+  resetToken: z.string().trim().min(1, "Reset token is required"),
+  newPassword: z.string().min(8, "Password must be at least 8 characters"),
+});
+
 const authRouter = Router();
 
 authRouter.post(
@@ -302,6 +307,55 @@ authRouter.post(
       response.status(200).json({
         message:
           "If an account with that email exists, a password reset link has been sent.",
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+authRouter.post(
+  "/reset-password",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const parsed = resetPasswordSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const { resetToken, newPassword } = parsed.data;
+      const tokenHash = crypto
+        .createHash("sha256")
+        .update(resetToken)
+        .digest("hex");
+
+      const user = await User.findOne({ passwordResetTokenHash: tokenHash }).select(
+        "+passwordResetTokenHash +passwordResetExpiresAt"
+      );
+
+      if (
+        !user ||
+        !user.passwordResetExpiresAt ||
+        user.passwordResetExpiresAt <= new Date()
+      ) {
+        response.status(400).json({ error: "Invalid or expired reset token" });
+        return;
+      }
+
+      user.passwordHash = await bcrypt.hash(newPassword, 10);
+      user.passwordResetTokenHash = undefined;
+      user.passwordResetExpiresAt = undefined;
+      await user.save();
+
+      response.status(200).json({
+        message: "Password has been reset successfully",
       });
     } catch (error) {
       next(error);
