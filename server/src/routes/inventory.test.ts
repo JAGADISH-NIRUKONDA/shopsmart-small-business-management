@@ -374,3 +374,39 @@ describe("GET /api/inventory/low-stock", () => {
     }
   });
 });
+
+describe("GET /api/inventory/out-of-stock", () => {
+  it("detects items with quantity <= 0", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+
+    Inventory.find = ((filter: Record<string, unknown>) => {
+      capturedFilter = filter;
+      return {
+        sort: () => ({
+          lean: async () => [{ _id: "inv-2", shopId, quantity: 0 }],
+        }),
+      };
+    }) as unknown as typeof Inventory.find;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/inventory/out-of-stock`, {
+        headers: { Authorization: `Bearer ${makeToken(shopId)}` },
+      });
+      const body = (await res.json()) as {
+        items: Array<Record<string, unknown>>;
+        count: number;
+      };
+      assert.equal(res.status, 200);
+      assert.deepEqual(capturedFilter, { shopId, quantity: { $lte: 0 } });
+      assert.equal(body.count, 1);
+    } finally {
+      server.close();
+    }
+  });
+});

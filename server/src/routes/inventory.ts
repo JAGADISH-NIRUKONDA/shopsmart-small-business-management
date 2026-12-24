@@ -202,6 +202,31 @@ inventoryRouter.get(
   }
 );
 
+inventoryRouter.get(
+  "/out-of-stock",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const items = await Inventory.find({ shopId, quantity: { $lte: 0 } })
+        .sort({ updatedAt: -1 })
+        .lean();
+
+      response.status(200).json({ items, count: items.length });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
 inventoryRouter.post(
   "/initial",
   async (request: Request, response: Response, next: NextFunction) => {
