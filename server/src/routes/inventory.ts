@@ -20,6 +20,26 @@ const initialStockSchema = z.object({
   location: z.string().trim().optional(),
 });
 
+const adjustStockSchema = z.object({
+  shopId: objectIdSchema.optional(),
+  productId: objectIdSchema,
+  quantityChange: z
+    .number()
+    .finite()
+    .refine((value) => value !== 0, "quantityChange must be non-zero"),
+  type: z
+    .enum([
+      StockMovementType.ADJUSTMENT,
+      StockMovementType.PURCHASE,
+      StockMovementType.SALE,
+      StockMovementType.RETURN,
+      StockMovementType.DAMAGE,
+    ])
+    .optional(),
+  reason: z.string().trim().optional(),
+  referenceId: z.string().trim().optional(),
+});
+
 function isDuplicateKeyError(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -150,6 +170,84 @@ inventoryRouter.post(
           .json({ error: "Inventory already initialized for this product" });
         return;
       }
+      next(error);
+    }
+  }
+);
+
+inventoryRouter.post(
+  "/adjust",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const parsed = adjustStockSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const shopId = resolveShopId(request, parsed.data.shopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const current = await Inventory.findOne({
+        shopId,
+        productId: parsed.data.productId,
+      }).lean();
+
+      if (!current) {
+        response
+          .status(404)
+          .json({ error: "Inventory record not found for this product" });
+        return;
+      }
+
+      const previousQuantity = current.quantity;
+      const newQuantity = previousQuantity + parsed.data.quantityChange;
+      if (newQuantity < 0) {
+        response.status(400).json({ error: "Insufficient stock for adjustment" });
+        return;
+      }
+
+      const updateFields: Record<string, unknown> = { quantity: newQuantity };
+      if (parsed.data.quantityChange > 0) {
+        updateFields.lastRestockedAt = new Date();
+      }
+
+      const inventory = await Inventory.findOneAndUpdate(
+        { _id: current._id, shopId },
+        { $set: updateFields },
+        { new: true, runValidators: true }
+      ).lean();
+
+      const movement = await StockMovement.create({
+        shopId,
+        productId: parsed.data.productId,
+        inventoryId: current._id,
+        type: parsed.data.type ?? StockMovementType.ADJUSTMENT,
+        quantityChange: parsed.data.quantityChange,
+        previousQuantity,
+        newQuantity,
+        reason: parsed.data.reason ?? "",
+        ...(parsed.data.referenceId ? { referenceId: parsed.data.referenceId } : {}),
+        ...(request.user?.userId &&
+        mongoose.Types.ObjectId.isValid(request.user.userId)
+          ? { performedBy: request.user.userId }
+          : {}),
+      });
+
+      response.status(200).json({
+        inventory,
+        movement: movement.toJSON(),
+      });
+    } catch (error) {
       next(error);
     }
   }
