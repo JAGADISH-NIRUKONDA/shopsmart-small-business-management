@@ -36,6 +36,13 @@ const createProductSchema = z.object({
   isActive: z.boolean().optional(),
 });
 
+const updateProductSchema = createProductSchema
+  .omit({ shopId: true })
+  .partial()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: "At least one field is required to update",
+  });
+
 function isDuplicateKeyError(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -164,6 +171,68 @@ productsRouter.post(
       });
 
       response.status(201).json({ product: product.toJSON() });
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        response
+          .status(409)
+          .json({ error: "Product with this SKU or barcode already exists" });
+        return;
+      }
+      next(error);
+    }
+  }
+);
+
+productsRouter.patch(
+  "/:id",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const id = String(request.params.id ?? "").trim();
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        response.status(400).json({ error: "Invalid product id" });
+        return;
+      }
+
+      const parsed = updateProductSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const updates = {
+        ...parsed.data,
+        ...(parsed.data.sku ? { sku: parsed.data.sku.toUpperCase() } : {}),
+      };
+
+      const product = await Product.findOneAndUpdate(
+        { _id: id, shopId, isArchived: false },
+        { $set: updates },
+        { new: true, runValidators: true }
+      ).lean();
+
+      if (!product) {
+        response.status(404).json({ error: "Product not found" });
+        return;
+      }
+
+      response.status(200).json({ product });
     } catch (error) {
       if (isDuplicateKeyError(error)) {
         response
