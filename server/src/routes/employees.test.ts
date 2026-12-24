@@ -354,3 +354,68 @@ describe("PATCH /api/employees/:id", () => {
     }
   });
 });
+
+describe("PATCH /api/employees/:id/status", () => {
+  it("activates and deactivates an employee", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+
+    Employee.findOneAndUpdate = ((
+      _filter: Record<string, unknown>,
+      update: { $set: { isActive: boolean } }
+    ) => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        isActive: update.$set.isActive,
+      }),
+    })) as unknown as typeof Employee.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const deactivate = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ isActive: false }),
+        }
+      );
+      const deactBody = (await deactivate.json()) as {
+        message: string;
+        employee: { isActive: boolean };
+      };
+      assert.equal(deactivate.status, 200);
+      assert.equal(deactBody.message, "Employee deactivated");
+      assert.equal(deactBody.employee.isActive, false);
+
+      const activate = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ isActive: true }),
+        }
+      );
+      const actBody = (await activate.json()) as {
+        message: string;
+        employee: { isActive: boolean };
+      };
+      assert.equal(activate.status, 200);
+      assert.equal(actBody.message, "Employee activated");
+      assert.equal(actBody.employee.isActive, true);
+    } finally {
+      server.close();
+    }
+  });
+});
