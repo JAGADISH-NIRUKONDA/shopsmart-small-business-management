@@ -2,6 +2,7 @@ import bcrypt from "bcryptjs";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import mongoose from "mongoose";
 import { z } from "zod";
+import { authenticateJwt, type AuthenticatedRequest } from "../middleware/auth.js";
 import { RefreshToken } from "../models/RefreshToken.js";
 import { User, UserRole } from "../models/User.js";
 import { signAccessToken } from "../utils/jwt.js";
@@ -35,6 +36,10 @@ const loginSchema = z.object({
 
 const refreshSchema = z.object({
   refreshToken: z.string().trim().min(1, "Refresh token is required"),
+});
+
+const logoutSchema = z.object({
+  refreshToken: z.string().trim().min(1).optional(),
 });
 
 const authRouter = Router();
@@ -209,6 +214,49 @@ authRouter.post(
         token,
         refreshToken: newRefreshToken,
       });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+authRouter.post(
+  "/logout",
+  authenticateJwt,
+  async (request: AuthenticatedRequest, response: Response, next: NextFunction) => {
+    try {
+      const parsed = logoutSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const userId = request.user?.userId;
+      if (!userId) {
+        response.status(401).json({ error: "Authentication required" });
+        return;
+      }
+
+      const filter: Record<string, unknown> = {
+        userId,
+        revokedAt: { $exists: false },
+      };
+
+      if (parsed.data.refreshToken) {
+        filter.tokenHash = hashRefreshToken(parsed.data.refreshToken);
+      }
+
+      await RefreshToken.updateMany(filter, {
+        $set: { revokedAt: new Date() },
+      });
+
+      response.status(200).json({ message: "Logged out successfully" });
     } catch (error) {
       next(error);
     }
