@@ -12,6 +12,7 @@ import productsRouter from "./products.js";
 
 const TEST_SECRET = "test-jwt-secret";
 const originalFind = Product.find;
+const originalCountDocuments = Product.countDocuments;
 const originalFindOne = Product.findOne;
 const originalFindOneAndUpdate = Product.findOneAndUpdate;
 const originalCreate = Product.create;
@@ -34,6 +35,7 @@ function makeToken(shopId: string) {
 
 afterEach(() => {
   Product.find = originalFind;
+  Product.countDocuments = originalCountDocuments;
   Product.findOne = originalFindOne;
   Product.findOneAndUpdate = originalFindOneAndUpdate;
   Product.create = originalCreate;
@@ -161,11 +163,14 @@ describe("POST /api/products", () => {
 });
 
 describe("GET /api/products", () => {
-  it("lists non-archived products scoped to authenticated user's shop", async () => {
+  it("lists non-archived products with pagination scoped to authenticated user's shop", async () => {
     process.env.JWT_SECRET = TEST_SECRET;
     const shopId = new mongoose.Types.ObjectId().toString();
+    const categoryId = new mongoose.Types.ObjectId().toString();
     let capturedFilter: Record<string, unknown> | undefined;
     let capturedSort: Record<string, unknown> | undefined;
+    let capturedSkip: number | undefined;
+    let capturedLimit: number | undefined;
 
     Product.find = ((filter: Record<string, unknown>) => {
       capturedFilter = filter;
@@ -173,11 +178,23 @@ describe("GET /api/products", () => {
         sort: (sort: Record<string, unknown>) => {
           capturedSort = sort;
           return {
-            lean: async () => [{ _id: "prod-1", name: "Mouse", shopId }],
+            skip: (skip: number) => {
+              capturedSkip = skip;
+              return {
+                limit: (limit: number) => {
+                  capturedLimit = limit;
+                  return {
+                    lean: async () => [{ _id: "prod-1", name: "Mouse", shopId }],
+                  };
+                },
+              };
+            },
           };
         },
       };
     }) as unknown as typeof Product.find;
+
+    Product.countDocuments = (async () => 25) as unknown as typeof Product.countDocuments;
 
     const server = createApp().listen(0);
     await once(server, "listening");
@@ -185,17 +202,54 @@ describe("GET /api/products", () => {
 
     try {
       const res = await fetch(
-        `http://127.0.0.1:${port}/api/products?shopId=${new mongoose.Types.ObjectId().toString()}`,
+        `http://127.0.0.1:${port}/api/products?shopId=${new mongoose.Types.ObjectId().toString()}&page=2&limit=10&categoryId=${categoryId}&isActive=true&minPrice=10&maxPrice=50&sortBy=price&sortOrder=asc`,
         {
           headers: { Authorization: `Bearer ${makeToken(shopId)}` },
         }
       );
-      const body = (await res.json()) as { products: Array<Record<string, unknown>> };
+      const body = (await res.json()) as {
+        products: Array<Record<string, unknown>>;
+        pagination: { page: number; limit: number; total: number; totalPages: number };
+      };
 
       assert.equal(res.status, 200);
-      assert.deepEqual(capturedFilter, { shopId, isArchived: false });
-      assert.deepEqual(capturedSort, { createdAt: -1 });
+      assert.deepEqual(capturedFilter, {
+        shopId,
+        isArchived: false,
+        categoryId,
+        isActive: true,
+        price: { $gte: 10, $lte: 50 },
+      });
+      assert.deepEqual(capturedSort, { price: 1 });
+      assert.equal(capturedSkip, 10);
+      assert.equal(capturedLimit, 10);
+      assert.deepEqual(body.pagination, {
+        page: 2,
+        limit: 10,
+        total: 25,
+        totalPages: 3,
+      });
       assert.equal(body.products.length, 1);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 400 for invalid categoryId filter", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products?categoryId=bad-id`,
+        {
+          headers: { Authorization: `Bearer ${makeToken(shopId)}` },
+        }
+      );
+      assert.equal(res.status, 400);
     } finally {
       server.close();
     }

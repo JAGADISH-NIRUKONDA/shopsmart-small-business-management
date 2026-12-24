@@ -72,6 +72,8 @@ const productsRouter = Router();
 
 productsRouter.use(authenticateJwt);
 
+const ALLOWED_SORT_FIELDS = new Set(["createdAt", "name", "price", "sku"]);
+
 productsRouter.get(
   "/",
   async (request: Request, response: Response, next: NextFunction) => {
@@ -87,11 +89,93 @@ productsRouter.get(
         return;
       }
 
-      const products = await Product.find({ shopId, isArchived: false })
-        .sort({ createdAt: -1 })
-        .lean();
+      const rawPage = Number(request.query.page ?? 1);
+      const rawLimit = Number(request.query.limit ?? 20);
+      const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+      const limit =
+        Number.isInteger(rawLimit) && rawLimit > 0
+          ? Math.min(rawLimit, 100)
+          : 20;
+      const skip = (page - 1) * limit;
 
-      response.status(200).json({ products });
+      const filter: Record<string, unknown> = { shopId };
+      if (request.query.includeArchived !== "true") {
+        filter.isArchived = false;
+      }
+
+      if (typeof request.query.categoryId === "string") {
+        const categoryId = request.query.categoryId.trim();
+        if (!mongoose.Types.ObjectId.isValid(categoryId)) {
+          response.status(400).json({ error: "Invalid categoryId" });
+          return;
+        }
+        filter.categoryId = categoryId;
+      }
+
+      if (typeof request.query.brandId === "string") {
+        const brandId = request.query.brandId.trim();
+        if (!mongoose.Types.ObjectId.isValid(brandId)) {
+          response.status(400).json({ error: "Invalid brandId" });
+          return;
+        }
+        filter.brandId = brandId;
+      }
+
+      if (request.query.isActive === "true" || request.query.isActive === "false") {
+        filter.isActive = request.query.isActive === "true";
+      }
+
+      const minPrice =
+        typeof request.query.minPrice === "string"
+          ? Number(request.query.minPrice)
+          : undefined;
+      const maxPrice =
+        typeof request.query.maxPrice === "string"
+          ? Number(request.query.maxPrice)
+          : undefined;
+
+      if (
+        (minPrice !== undefined && !Number.isFinite(minPrice)) ||
+        (maxPrice !== undefined && !Number.isFinite(maxPrice))
+      ) {
+        response.status(400).json({ error: "Invalid price filter" });
+        return;
+      }
+
+      if (minPrice !== undefined || maxPrice !== undefined) {
+        const priceFilter: Record<string, number> = {};
+        if (minPrice !== undefined) priceFilter.$gte = minPrice;
+        if (maxPrice !== undefined) priceFilter.$lte = maxPrice;
+        filter.price = priceFilter;
+      }
+
+      const rawSortBy =
+        typeof request.query.sortBy === "string"
+          ? request.query.sortBy.trim()
+          : "createdAt";
+      const sortBy = ALLOWED_SORT_FIELDS.has(rawSortBy)
+        ? rawSortBy
+        : "createdAt";
+      const sortOrder = request.query.sortOrder === "asc" ? 1 : -1;
+
+      const [products, total] = await Promise.all([
+        Product.find(filter)
+          .sort({ [sortBy]: sortOrder })
+          .skip(skip)
+          .limit(limit)
+          .lean(),
+        Product.countDocuments(filter),
+      ]);
+
+      response.status(200).json({
+        products,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.ceil(total / limit),
+        },
+      });
     } catch (error) {
       next(error);
     }
