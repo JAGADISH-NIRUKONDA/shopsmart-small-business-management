@@ -11,6 +11,8 @@ import { UserRole } from "../models/User.js";
 import employeesRouter from "./employees.js";
 
 const TEST_SECRET = "test-jwt-secret";
+const originalFind = Employee.find;
+const originalCountDocuments = Employee.countDocuments;
 const originalFindOne = Employee.findOne;
 const originalCreate = Employee.create;
 const originalJwtSecret = process.env.JWT_SECRET;
@@ -35,6 +37,8 @@ function makeToken(shopId: string) {
 }
 
 afterEach(() => {
+  Employee.find = originalFind;
+  Employee.countDocuments = originalCountDocuments;
   Employee.findOne = originalFindOne;
   Employee.create = originalCreate;
   if (originalJwtSecret === undefined) {
@@ -144,6 +148,56 @@ describe("POST /api/employees", () => {
         body: JSON.stringify({ name: "Riya", email: "invalid-email" }),
       });
       assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("GET /api/employees", () => {
+  it("lists employees with filters and pagination scoped to shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+
+    Employee.find = ((filter: Record<string, unknown>) => {
+      capturedFilter = filter;
+      return {
+        sort: () => ({
+          skip: () => ({
+            limit: () => ({
+              lean: async () => [
+                { _id: "emp-1", name: "Riya", role: EmployeeRole.ACCOUNTANT },
+              ],
+            }),
+          }),
+        }),
+      };
+    }) as unknown as typeof Employee.find;
+
+    Employee.countDocuments = (async () => 1) as unknown as typeof Employee.countDocuments;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/employees?role=ACCOUNTANT&isActive=true&page=1&limit=10`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      const body = (await res.json()) as {
+        employees: Array<Record<string, unknown>>;
+        pagination: { total: number };
+      };
+      assert.equal(res.status, 200);
+      assert.deepEqual(capturedFilter, {
+        shopId,
+        role: EmployeeRole.ACCOUNTANT,
+        isActive: true,
+      });
+      assert.equal(body.employees.length, 1);
+      assert.equal(body.pagination.total, 1);
     } finally {
       server.close();
     }

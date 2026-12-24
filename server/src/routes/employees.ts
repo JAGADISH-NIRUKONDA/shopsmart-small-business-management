@@ -63,6 +63,80 @@ const employeesRouter = Router();
 
 employeesRouter.use(authenticateJwt);
 
+employeesRouter.get(
+  "/",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const filter: Record<string, unknown> = { shopId };
+
+      if (typeof request.query.role === "string") {
+        const role = request.query.role.trim().toUpperCase();
+        if (!Object.values(EmployeeRole).includes(role as EmployeeRoleType)) {
+          response.status(400).json({ error: "Invalid employee role filter" });
+          return;
+        }
+        filter.role = role;
+      }
+
+      if (request.query.isActive === "true" || request.query.isActive === "false") {
+        filter.isActive = request.query.isActive === "true";
+      }
+
+      if (typeof request.query.q === "string" && request.query.q.trim()) {
+        const escaped = request.query.q
+          .trim()
+          .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const pattern = new RegExp(escaped, "i");
+        filter.$or = [
+          { name: pattern },
+          { email: pattern },
+          { employeeCode: pattern },
+        ];
+      }
+
+      const rawPage = Number(request.query.page ?? 1);
+      const rawLimit = Number(request.query.limit ?? 20);
+      const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+      const limit =
+        Number.isInteger(rawLimit) && rawLimit > 0
+          ? Math.min(rawLimit, 100)
+          : 20;
+      const skip = (page - 1) * limit;
+
+      const [employees, total] = await Promise.all([
+        Employee.find(filter)
+          .sort({ createdAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .lean(),
+        Employee.countDocuments(filter),
+      ]);
+
+      response.status(200).json({
+        employees,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.ceil(total / limit),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
 employeesRouter.post(
   "/",
   async (request: Request, response: Response, next: NextFunction) => {
