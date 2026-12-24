@@ -7,6 +7,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { setAccessToken as setApiAccessToken } from '../services/api';
 import {
   login as loginRequest,
   logout as logoutRequest,
@@ -50,6 +51,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setIsLoading(true);
     try {
       const response = await loginRequest(payload);
+      setApiAccessToken(response.token);
       setAccessToken(response.token);
       setRefreshToken(response.refreshToken);
       setUser(response.user as AuthUser);
@@ -67,6 +69,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const tokenToRevoke = accessToken;
     const refreshToRevoke = refreshToken;
 
+    setApiAccessToken(null);
     setAccessToken(null);
     setRefreshToken(null);
     setUser(null);
