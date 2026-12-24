@@ -396,4 +396,59 @@ authRouter.get(
   }
 );
 
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, "Current password is required"),
+  newPassword: z.string().min(8, "Password must be at least 8 characters"),
+});
+
+authRouter.patch(
+  "/change-password",
+  authenticateJwt,
+  async (request: AuthenticatedRequest, response: Response, next: NextFunction) => {
+    try {
+      const parsed = changePasswordSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const userId = request.user?.userId;
+      if (!userId) {
+        response.status(401).json({ error: "Authentication required" });
+        return;
+      }
+
+      const user = await User.findById(userId).select("+passwordHash");
+      if (!user) {
+        response.status(404).json({ error: "User not found" });
+        return;
+      }
+
+      const isCurrentValid = await bcrypt.compare(
+        parsed.data.currentPassword,
+        user.passwordHash
+      );
+      if (!isCurrentValid) {
+        response.status(400).json({ error: "Current password is incorrect" });
+        return;
+      }
+
+      user.passwordHash = await bcrypt.hash(parsed.data.newPassword, 10);
+      await user.save();
+
+      response.status(200).json({
+        message: "Password changed successfully",
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
 export default authRouter;
