@@ -203,3 +203,64 @@ describe("GET /api/employees", () => {
     }
   });
 });
+
+describe("GET /api/employees/:id", () => {
+  it("returns employee details scoped to shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+
+    Employee.findOne = ((filter: Record<string, unknown>) => {
+      capturedFilter = filter;
+      return {
+        lean: async () => ({ _id: employeeId, shopId, name: "Riya" }),
+      };
+    }) as unknown as typeof Employee.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      const body = (await res.json()) as { employee: Record<string, unknown> };
+      assert.equal(res.status, 200);
+      assert.deepEqual(capturedFilter, { _id: employeeId, shopId });
+      assert.equal(body.employee._id, employeeId);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 400 for invalid id and 404 when missing", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const missingId = new mongoose.Types.ObjectId().toString();
+
+    Employee.findOne = (() => ({ lean: async () => null })) as unknown as typeof Employee.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const bad = await fetch(
+        `http://127.0.0.1:${port}/api/employees/invalid-id`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      assert.equal(bad.status, 400);
+
+      const missing = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${missingId}`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      assert.equal(missing.status, 404);
+    } finally {
+      server.close();
+    }
+  });
+});
