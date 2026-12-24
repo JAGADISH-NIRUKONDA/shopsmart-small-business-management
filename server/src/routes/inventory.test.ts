@@ -337,3 +337,40 @@ describe("GET /api/inventory/movements", () => {
     }
   });
 });
+
+describe("GET /api/inventory/low-stock", () => {
+  it("detects items with quantity > 0 and <= reorderLevel", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+
+    Inventory.find = ((filter: Record<string, unknown>) => {
+      capturedFilter = filter;
+      return {
+        sort: () => ({
+          lean: async () => [{ _id: "inv-1", shopId, quantity: 4, reorderLevel: 10 }],
+        }),
+      };
+    }) as unknown as typeof Inventory.find;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/inventory/low-stock`, {
+        headers: { Authorization: `Bearer ${makeToken(shopId)}` },
+      });
+      const body = (await res.json()) as { items: Array<Record<string, unknown>>; count: number };
+      assert.equal(res.status, 200);
+      assert.equal(capturedFilter?.shopId, shopId);
+      assert.deepEqual(capturedFilter?.quantity, { $gt: 0 });
+      assert.deepEqual(capturedFilter?.$expr, {
+        $lte: ["$quantity", "$reorderLevel"],
+      });
+      assert.equal(body.count, 1);
+    } finally {
+      server.close();
+    }
+  });
+});

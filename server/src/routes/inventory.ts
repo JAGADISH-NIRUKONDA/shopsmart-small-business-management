@@ -157,6 +157,51 @@ inventoryRouter.get(
   }
 );
 
+inventoryRouter.get(
+  "/low-stock",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const rawThreshold =
+        typeof request.query.threshold === "string"
+          ? Number(request.query.threshold)
+          : undefined;
+
+      if (
+        rawThreshold !== undefined &&
+        (!Number.isFinite(rawThreshold) || rawThreshold < 0)
+      ) {
+        response.status(400).json({ error: "Invalid threshold filter" });
+        return;
+      }
+
+      const filter: Record<string, unknown> =
+        rawThreshold !== undefined
+          ? { shopId, quantity: { $gt: 0, $lte: rawThreshold } }
+          : {
+              shopId,
+              quantity: { $gt: 0 },
+              $expr: { $lte: ["$quantity", "$reorderLevel"] },
+            };
+
+      const items = await Inventory.find(filter).sort({ quantity: 1 }).lean();
+
+      response.status(200).json({ items, count: items.length });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
 inventoryRouter.post(
   "/initial",
   async (request: Request, response: Response, next: NextFunction) => {
