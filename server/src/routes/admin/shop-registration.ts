@@ -20,6 +20,27 @@ const registerShopSchema = z.object({
   address: z.string().trim().min(1).optional(),
 });
 
+const updateShopSchema = z
+  .object({
+    name: z.string().trim().min(1, "Shop name cannot be empty").optional(),
+    email: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .email("Valid email is required")
+      .optional(),
+    phone: z.string().trim().min(1, "Phone cannot be empty").optional(),
+    address: z.string().trim().min(1, "Address cannot be empty").optional(),
+  })
+  .refine(
+    (data) =>
+      data.name !== undefined ||
+      data.email !== undefined ||
+      data.phone !== undefined ||
+      data.address !== undefined,
+    "At least one shop field must be provided"
+  );
+
 function generateShopCode(): string {
   return `SHOP-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
 }
@@ -91,6 +112,99 @@ shopRegistrationRouter.post(
         return;
       }
 
+      next(error);
+    }
+  }
+);
+
+shopRegistrationRouter.get(
+  "/:shopId",
+  authenticateJwt,
+  requireRole(UserRole.SUPER_ADMIN),
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const shopId = String(request.params.shopId ?? "");
+      if (!mongoose.Types.ObjectId.isValid(shopId)) {
+        response.status(400).json({ error: "Invalid shop ID" });
+        return;
+      }
+
+      const shop = await Shop.findById(shopId).lean();
+      if (!shop) {
+        response.status(404).json({ error: "Shop not found" });
+        return;
+      }
+
+      response.status(200).json({
+        shop: {
+          id: shop._id.toString(),
+          name: shop.name,
+          shopCode: shop.shopCode,
+          owner: shop.owner.toString(),
+          ...(shop.email ? { email: shop.email } : {}),
+          ...(shop.phone ? { phone: shop.phone } : {}),
+          ...(shop.address ? { address: shop.address } : {}),
+          status: shop.status,
+          createdAt: shop.createdAt,
+          updatedAt: shop.updatedAt,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+shopRegistrationRouter.patch(
+  "/:shopId",
+  authenticateJwt,
+  requireRole(UserRole.SUPER_ADMIN),
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const shopId = String(request.params.shopId ?? "");
+      if (!mongoose.Types.ObjectId.isValid(shopId)) {
+        response.status(400).json({ error: "Invalid shop ID" });
+        return;
+      }
+
+      const parsed = updateShopSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const shop = await Shop.findByIdAndUpdate(
+        shopId,
+        { $set: parsed.data },
+        { new: true, runValidators: true }
+      ).lean();
+
+      if (!shop) {
+        response.status(404).json({ error: "Shop not found" });
+        return;
+      }
+
+      response.status(200).json({
+        shop: {
+          id: shop._id.toString(),
+          name: shop.name,
+          shopCode: shop.shopCode,
+          owner: shop.owner.toString(),
+          ...(shop.email ? { email: shop.email } : {}),
+          ...(shop.phone ? { phone: shop.phone } : {}),
+          ...(shop.address ? { address: shop.address } : {}),
+          status: shop.status,
+          createdAt: shop.createdAt,
+          updatedAt: shop.updatedAt,
+        },
+      });
+    } catch (error) {
       next(error);
     }
   }
