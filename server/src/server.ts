@@ -1,4 +1,5 @@
 import "dotenv/config";
+import path from "node:path";
 import express from "express";
 import { connectDatabase } from "./config/database";
 import { errorHandler } from "./middleware/errorHandler";
@@ -30,7 +31,8 @@ app.use((request, response, next) => {
   next();
 });
 
-app.use(express.json());
+app.use(express.json({ limit: "10mb" }));
+app.use("/uploads", express.static(path.resolve("uploads")));
 app.use("/api/health", healthRouter);
 app.use("/api/auth", authRouter);
 app.use("/api/products", productsRouter);

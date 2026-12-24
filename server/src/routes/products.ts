@@ -4,6 +4,7 @@ import { z } from "zod";
 import { authenticateJwt } from "../middleware/auth.js";
 import { Product, isValidBarcode } from "../models/Product.js";
 import { UserRole } from "../models/User.js";
+import { MAX_PRODUCT_IMAGES, saveProductImage } from "../utils/imageUpload.js";
 import { generateSku, normalizeSku } from "../utils/sku.js";
 
 const objectIdSchema = z
@@ -75,6 +76,13 @@ function resolveShopId(
 
   return shopId && mongoose.Types.ObjectId.isValid(shopId) ? shopId : undefined;
 }
+
+const uploadImagesSchema = z.object({
+  images: z
+    .array(z.string().trim().min(1))
+    .min(1, "At least one image is required")
+    .max(MAX_PRODUCT_IMAGES, `Cannot upload more than ${MAX_PRODUCT_IMAGES} images at once`),
+});
 
 const productsRouter = Router();
 
@@ -420,6 +428,77 @@ productsRouter.delete(
       }
 
       response.status(200).json({ message: "Product archived", product });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+productsRouter.post(
+  "/:id/images",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const id = String(request.params.id ?? "").trim();
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        response.status(400).json({ error: "Invalid product id" });
+        return;
+      }
+
+      const parsed = uploadImagesSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const existing = await Product.findOne({
+        _id: id,
+        shopId,
+        isArchived: false,
+      }).lean();
+
+      if (!existing) {
+        response.status(404).json({ error: "Product not found" });
+        return;
+      }
+
+      const existingCount = Array.isArray(existing.images)
+        ? existing.images.length
+        : 0;
+      if (existingCount + parsed.data.images.length > MAX_PRODUCT_IMAGES) {
+        response.status(400).json({
+          error: `Product cannot have more than ${MAX_PRODUCT_IMAGES} images`,
+        });
+        return;
+      }
+
+      const uploadedUrls = await Promise.all(
+        parsed.data.images.map((image) => saveProductImage(image))
+      );
+
+      const product = await Product.findOneAndUpdate(
+        { _id: id, shopId, isArchived: false },
+        { $push: { images: { $each: uploadedUrls } } },
+        { new: true }
+      ).lean();
+
+      response.status(200).json({ images: uploadedUrls, product });
     } catch (error) {
       next(error);
     }
