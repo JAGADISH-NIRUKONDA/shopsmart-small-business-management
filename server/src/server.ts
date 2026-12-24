@@ -10,6 +10,7 @@ import authRouter from "./routes/auth";
 import subscriptionsRouter from "./routes/admin/subscriptions.js";
 import brandsRouter from "./routes/brands";
 import categoriesRouter from "./routes/categories";
+import employeesRouter from "./routes/employees";
 import healthRouter from "./routes/health";
 import inventoryRouter from "./routes/inventory";
 import productsRouter from "./routes/products";
@@ -45,6 +46,7 @@ app.use("/api/auth", authRouter);
 app.use("/api/admin/subscriptions", subscriptionsRouter);
 app.use("/api/brands", brandsRouter);
 app.use("/api/categories", categoriesRouter);
+app.use("/api/employees", employeesRouter);
 app.use("/api/inventory", inventoryRouter);
 app.use("/api/products", productsRouter);
 app.get(
