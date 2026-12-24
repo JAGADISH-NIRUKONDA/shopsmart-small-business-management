@@ -5,7 +5,9 @@ import express from "express";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { errorHandler } from "../middleware/errorHandler.js";
+import { RefreshToken } from "../models/RefreshToken.js";
 import { User, UserRole } from "../models/User.js";
+import { hashRefreshToken } from "../utils/refreshToken.js";
 import authRouter from "./auth.js";
 
 interface JsonResponse {
@@ -14,7 +16,7 @@ interface JsonResponse {
 }
 
 async function postAuth(
-  path: "/api/auth/register" | "/api/auth/login",
+  path: "/api/auth/register" | "/api/auth/login" | "/api/auth/refresh",
   payload: Record<string, unknown>
 ): Promise<JsonResponse> {
   const app = express();
@@ -150,10 +152,12 @@ describe("POST /api/auth/register", () => {
 
 describe("POST /api/auth/login", () => {
   const originalFindOne = User.findOne.bind(User);
+  const originalRefreshCreate = RefreshToken.create.bind(RefreshToken);
   const originalJwtSecret = process.env.JWT_SECRET;
 
   afterEach(() => {
     User.findOne = originalFindOne;
+    RefreshToken.create = originalRefreshCreate;
     process.env.JWT_SECRET = originalJwtSecret;
   });
 
@@ -245,6 +249,10 @@ describe("POST /api/auth/login", () => {
       select: async () => user,
     })) as unknown as typeof User.findOne;
 
+    RefreshToken.create = (async (doc: Record<string, unknown>) => {
+      return new RefreshToken(doc);
+    }) as unknown as typeof RefreshToken.create;
+
     const { status, body } = await postAuth("/api/auth/login", {
       email: "  OWNER@ShopSmart.com ",
       password: "Password123!",
@@ -252,6 +260,7 @@ describe("POST /api/auth/login", () => {
 
     assert.equal(status, 200);
     assert.equal(typeof body.token, "string");
+    assert.equal(typeof body.refreshToken, "string");
 
     const decoded = jwt.verify(
       body.token as string,
@@ -264,5 +273,122 @@ describe("POST /api/auth/login", () => {
     const returnedUser = body.user as Record<string, unknown>;
     assert.equal(returnedUser.email, "owner@shopsmart.com");
     assert.equal("passwordHash" in returnedUser, false);
+  });
+});
+
+describe("POST /api/auth/refresh", () => {
+  const originalRefreshFindOne = RefreshToken.findOne.bind(RefreshToken);
+  const originalRefreshCreate = RefreshToken.create.bind(RefreshToken);
+  const originalUserFindById = User.findById.bind(User);
+  const originalJwtSecret = process.env.JWT_SECRET;
+
+  afterEach(() => {
+    RefreshToken.findOne = originalRefreshFindOne;
+    RefreshToken.create = originalRefreshCreate;
+    User.findById = originalUserFindById;
+    process.env.JWT_SECRET = originalJwtSecret;
+  });
+
+  it("rejects missing refreshToken with HTTP 400", async () => {
+    const { status, body } = await postAuth("/api/auth/refresh", {});
+    assert.equal(status, 400);
+    assert.equal(body.error, "Validation failed");
+  });
+
+  it("rejects unknown/invalid refreshToken with HTTP 401", async () => {
+    RefreshToken.findOne = (async () => null) as unknown as typeof RefreshToken.findOne;
+
+    const { status, body } = await postAuth("/api/auth/refresh", {
+      refreshToken: "unknown-token",
+    });
+
+    assert.equal(status, 401);
+    assert.equal(body.error, "Invalid refresh token");
+  });
+
+  it("rejects expired refreshToken with HTTP 401", async () => {
+    const expired = new RefreshToken({
+      userId: new mongoose.Types.ObjectId(),
+      tokenHash: hashRefreshToken("expired-token"),
+      expiresAt: new Date(Date.now() - 60_000),
+    });
+
+    RefreshToken.findOne = (async () =>
+      expired) as unknown as typeof RefreshToken.findOne;
+
+    const { status, body } = await postAuth("/api/auth/refresh", {
+      refreshToken: "expired-token",
+    });
+
+    assert.equal(status, 401);
+    assert.equal(body.error, "Refresh token has expired");
+  });
+
+  it("rejects revoked refreshToken (token reuse) with HTTP 401", async () => {
+    const revoked = new RefreshToken({
+      userId: new mongoose.Types.ObjectId(),
+      tokenHash: hashRefreshToken("revoked-token"),
+      expiresAt: new Date(Date.now() + 60_000),
+      revokedAt: new Date(),
+    });
+
+    RefreshToken.findOne = (async () =>
+      revoked) as unknown as typeof RefreshToken.findOne;
+
+    const { status, body } = await postAuth("/api/auth/refresh", {
+      refreshToken: "revoked-token",
+    });
+
+    assert.equal(status, 401);
+    assert.equal(body.error, "Refresh token has been revoked");
+  });
+
+  it("rotates refreshToken and issues new access token on valid refresh", async () => {
+    process.env.JWT_SECRET = "test-jwt-secret";
+    const shopId = new mongoose.Types.ObjectId();
+    const user = new User({
+      name: "Owner",
+      email: "owner@shopsmart.com",
+      passwordHash: "hashed",
+      role: UserRole.SHOP_OWNER,
+      shopId,
+      isActive: true,
+    });
+
+    const stored = new RefreshToken({
+      userId: user._id,
+      tokenHash: hashRefreshToken("valid-refresh-token"),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    stored.save = (async () => stored) as unknown as typeof stored.save;
+
+    RefreshToken.findOne = (async () =>
+      stored) as unknown as typeof RefreshToken.findOne;
+    User.findById = (async () => user) as unknown as typeof User.findById;
+
+    let newHash = "";
+    RefreshToken.create = (async (doc: Record<string, unknown>) => {
+      newHash = String(doc.tokenHash ?? "");
+      return new RefreshToken(doc);
+    }) as unknown as typeof RefreshToken.create;
+
+    const { status, body } = await postAuth("/api/auth/refresh", {
+      refreshToken: "valid-refresh-token",
+    });
+
+    assert.equal(status, 200);
+    assert.ok(stored.revokedAt instanceof Date);
+    assert.equal(typeof body.token, "string");
+    assert.equal(typeof body.refreshToken, "string");
+    assert.notEqual(body.refreshToken, "valid-refresh-token");
+    assert.equal(newHash, hashRefreshToken(body.refreshToken as string));
+
+    const decoded = jwt.verify(
+      body.token as string,
+      "test-jwt-secret"
+    ) as jwt.JwtPayload;
+    assert.equal(decoded.userId, user._id.toString());
+    assert.equal(decoded.role, UserRole.SHOP_OWNER);
+    assert.equal(decoded.shopId, shopId.toString());
   });
 });
