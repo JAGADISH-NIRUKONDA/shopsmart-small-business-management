@@ -515,3 +515,69 @@ describe("DELETE /api/products/:id", () => {
     }
   });
 });
+
+describe("GET /api/products/search", () => {
+  it("searches non-archived products scoped to authenticated user's shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+    let capturedLimit: number | undefined;
+
+    Product.find = ((filter: Record<string, unknown>) => {
+      capturedFilter = filter;
+      return {
+        sort: () => ({
+          limit: (limit: number) => {
+            capturedLimit = limit;
+            return {
+              lean: async () => [{ _id: "prod-1", name: "Wireless Mouse", shopId }],
+            };
+          },
+        }),
+      };
+    }) as unknown as typeof Product.find;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/search?q=mouse`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      const body = (await res.json()) as {
+        query: string;
+        products: Array<Record<string, unknown>>;
+      };
+
+      assert.equal(res.status, 200);
+      assert.equal(body.query, "mouse");
+      assert.equal(capturedFilter?.shopId, shopId);
+      assert.equal(capturedFilter?.isArchived, false);
+      assert.ok(Array.isArray(capturedFilter?.$or));
+      assert.equal(capturedLimit, 50);
+      assert.equal(body.products.length, 1);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 400 when search query q is missing", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/search?q=%20`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+});
