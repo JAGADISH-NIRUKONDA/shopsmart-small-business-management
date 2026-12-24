@@ -363,4 +363,37 @@ authRouter.post(
   }
 );
 
+authRouter.get(
+  "/profile",
+  authenticateJwt,
+  async (request: AuthenticatedRequest, response: Response, next: NextFunction) => {
+    try {
+      const userId = request.user?.userId;
+      if (!userId) {
+        response.status(401).json({ error: "Authentication required" });
+        return;
+      }
+
+      const user = await User.findById(userId);
+      if (!user) {
+        response.status(404).json({ error: "User not found" });
+        return;
+      }
+
+      response.status(200).json({
+        user: {
+          userId: user._id.toString(),
+          name: user.name,
+          email: user.email,
+          ...(user.phone ? { phone: user.phone } : {}),
+          role: user.role,
+          ...(user.shopId ? { shopId: user.shopId.toString() } : {}),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
 export default authRouter;
