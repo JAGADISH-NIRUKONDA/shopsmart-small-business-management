@@ -52,6 +52,10 @@ function isDuplicateKeyError(error: unknown): boolean {
   );
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function resolveShopId(
   request: Request,
   overrideShopId?: string
@@ -88,6 +92,50 @@ productsRouter.get(
         .lean();
 
       response.status(200).json({ products });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+productsRouter.get(
+  "/search",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const q =
+        typeof request.query.q === "string" ? request.query.q.trim() : "";
+      if (!q) {
+        response.status(400).json({ error: "Search query q is required" });
+        return;
+      }
+
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const pattern = new RegExp(escapeRegex(q), "i");
+      const products = await Product.find({
+        shopId,
+        isArchived: false,
+        $or: [
+          { name: pattern },
+          { sku: pattern },
+          { barcode: pattern },
+          { description: pattern },
+        ],
+      })
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .lean();
+
+      response.status(200).json({ query: q, products });
     } catch (error) {
       next(error);
     }
