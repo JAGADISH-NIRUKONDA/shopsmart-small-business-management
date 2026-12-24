@@ -212,3 +212,79 @@ describe("GET /api/products", () => {
     }
   });
 });
+
+describe("GET /api/products/:id", () => {
+  it("returns product details scoped to authenticated user's shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+
+    Product.findOne = ((filter: Record<string, unknown>) => {
+      capturedFilter = filter;
+      return {
+        lean: async () => ({ _id: productId, name: "Mouse", shopId }),
+      };
+    }) as unknown as typeof Product.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/${productId}`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      const body = (await res.json()) as { product: Record<string, unknown> };
+
+      assert.equal(res.status, 200);
+      assert.deepEqual(capturedFilter, { _id: productId, shopId });
+      assert.equal(body.product._id, productId);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 400 for invalid product id", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/not-an-id`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 404 when product is not found", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+
+    Product.findOne = (() => ({
+      lean: async () => null,
+    })) as unknown as typeof Product.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/${productId}`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      assert.equal(res.status, 404);
+    } finally {
+      server.close();
+    }
+  });
+});
