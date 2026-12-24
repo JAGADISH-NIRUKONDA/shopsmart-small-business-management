@@ -699,3 +699,96 @@ describe("GET /api/products/search", () => {
     }
   });
 });
+
+describe("POST /api/products/:id/images", () => {
+  it("appends validated image URLs to product", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+    let capturedUpdate: Record<string, unknown> | undefined;
+
+    Product.findOne = (() => ({
+      lean: async () => ({
+        _id: productId,
+        shopId,
+        isArchived: false,
+        images: ["https://cdn.example.com/old.png"],
+      }),
+    })) as unknown as typeof Product.findOne;
+
+    Product.findOneAndUpdate = ((
+      _filter: Record<string, unknown>,
+      update: Record<string, unknown>
+    ) => {
+      capturedUpdate = update;
+      return {
+        lean: async () => ({
+          _id: productId,
+          shopId,
+          images: [
+            "https://cdn.example.com/old.png",
+            "https://cdn.example.com/new.png",
+          ],
+        }),
+      };
+    }) as unknown as typeof Product.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/${productId}/images`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ images: ["https://cdn.example.com/new.png"] }),
+        }
+      );
+      const body = (await res.json()) as { images: string[] };
+
+      assert.equal(res.status, 200);
+      assert.deepEqual(body.images, ["https://cdn.example.com/new.png"]);
+      assert.deepEqual(capturedUpdate, {
+        $push: { images: { $each: ["https://cdn.example.com/new.png"] } },
+      });
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 404 when product is not found", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+
+    Product.findOne = (() => ({
+      lean: async () => null,
+    })) as unknown as typeof Product.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/products/${productId}/images`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ images: ["https://cdn.example.com/new.png"] }),
+        }
+      );
+      assert.equal(res.status, 404);
+    } finally {
+      server.close();
+    }
+  });
+});
