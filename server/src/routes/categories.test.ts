@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, it } from "node:test";
+import express from "express";
+import jwt from "jsonwebtoken";
+import mongoose from "mongoose";
+import { errorHandler } from "../middleware/errorHandler.js";
+import { Category } from "../models/Category.js";
+import { UserRole } from "../models/User.js";
+import categoriesRouter from "./categories.js";
+
+const TEST_SECRET = "test-jwt-secret";
+const originalFindOne = Category.findOne;
+const originalCreate = Category.create;
+const originalJwtSecret = process.env.JWT_SECRET;
+
+function createApp() {
+  const app = express();
+  app.use(express.json());
+  app.use("/api/categories", categoriesRouter);
+  app.use(errorHandler);
+  return app;
+}
+
+function makeToken(shopId: string) {
+  return jwt.sign(
+    {
+      userId: new mongoose.Types.ObjectId().toString(),
+      role: UserRole.SHOP_OWNER,
+      shopId,
+    },
+    TEST_SECRET
+  );
+}
+
+afterEach(() => {
+  Category.findOne = originalFindOne;
+  Category.create = originalCreate;
+  if (originalJwtSecret === undefined) {
+    delete process.env.JWT_SECRET;
+  } else {
+    process.env.JWT_SECRET = originalJwtSecret;
+  }
+});
+
+describe("POST /api/categories", () => {
+  it("requires authentication", async () => {
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/categories`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Electronics" }),
+      });
+      assert.equal(res.status, 401);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("creates a category with auto-generated slug scoped to shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    let capturedData: Record<string, unknown> | undefined;
+
+    Category.findOne = (() => ({
+      lean: async () => null,
+    })) as unknown as typeof Category.findOne;
+
+    Category.create = (async (data: Record<string, unknown>) => {
+      capturedData = data;
+      return { toJSON: () => ({ _id: "cat-1", ...data }) };
+    }) as unknown as typeof Category.create;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/categories`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({
+          name: "Home & Kitchen",
+          shopId: new mongoose.Types.ObjectId().toString(),
+        }),
+      });
+      const body = (await res.json()) as { category: Record<string, unknown> };
+
+      assert.equal(res.status, 201);
+      assert.equal(capturedData?.shopId, shopId);
+      assert.equal(capturedData?.slug, "home-kitchen");
+      assert.equal(body.category.name, "Home & Kitchen");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects duplicate slug with 409", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+
+    Category.findOne = (() => ({
+      lean: async () => ({ _id: "existing" }),
+    })) as unknown as typeof Category.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/categories`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({ name: "Electronics" }),
+      });
+      assert.equal(res.status, 409);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 400 for invalid payload", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/categories`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({ name: "" }),
+      });
+      assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+});

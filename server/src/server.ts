@@ -4,6 +4,7 @@ import express from "express";
 import { connectDatabase } from "./config/database";
 import { errorHandler } from "./middleware/errorHandler";
 import authRouter from "./routes/auth";
+import categoriesRouter from "./routes/categories";
 import healthRouter from "./routes/health";
 import productsRouter from "./routes/products";
 
@@ -35,6 +36,7 @@ app.use(express.json({ limit: "10mb" }));
 app.use("/uploads", express.static(path.resolve("uploads")));
 app.use("/api/health", healthRouter);
 app.use("/api/auth", authRouter);
+app.use("/api/categories", categoriesRouter);
 app.use("/api/products", productsRouter);
 
 app.use((_request, response) => {
