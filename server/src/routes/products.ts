@@ -2,7 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import mongoose from "mongoose";
 import { z } from "zod";
 import { authenticateJwt } from "../middleware/auth.js";
-import { Product } from "../models/Product.js";
+import { Product, isValidBarcode } from "../models/Product.js";
 import { UserRole } from "../models/User.js";
 import { generateSku, normalizeSku } from "../utils/sku.js";
 
@@ -15,7 +15,14 @@ const createProductSchema = z.object({
   shopId: objectIdSchema.optional(),
   name: z.string().trim().min(1, "Product name is required"),
   sku: z.string().trim().min(1, "SKU is required").optional(),
-  barcode: z.string().trim().min(1).optional(),
+  barcode: z
+    .string()
+    .trim()
+    .refine(
+      isValidBarcode,
+      "Barcode must be 4-32 alphanumeric characters or hyphens"
+    )
+    .optional(),
   description: z.string().trim().optional(),
   categoryId: objectIdSchema.optional(),
   brandId: objectIdSchema.optional(),

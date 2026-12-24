@@ -77,4 +77,33 @@ describe("Product Model Validation", () => {
     assert.ok(skuIndex);
     assert.equal(skuIndex[1].unique, true);
   });
+
+  it("accepts valid barcode formats and rejects invalid barcodes", () => {
+    const valid = new Product({
+      shopId: new mongoose.Types.ObjectId(),
+      name: "Scanner Item",
+      sku: "SC-001",
+      barcode: "8901234567890",
+      price: 15,
+    });
+    assert.equal(valid.validateSync(), undefined);
+
+    const tooShort = new Product({
+      shopId: new mongoose.Types.ObjectId(),
+      name: "Scanner Item",
+      sku: "SC-002",
+      barcode: "12",
+      price: 15,
+    });
+    assert.ok(tooShort.validateSync()?.errors.barcode);
+
+    const invalidChars = new Product({
+      shopId: new mongoose.Types.ObjectId(),
+      name: "Scanner Item",
+      sku: "SC-003",
+      barcode: "1234$#@!",
+      price: 15,
+    });
+    assert.ok(invalidChars.validateSync()?.errors.barcode);
+  });
 });

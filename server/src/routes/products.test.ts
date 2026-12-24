@@ -200,6 +200,30 @@ describe("POST /api/products", () => {
       server.close();
     }
   });
+
+  it("returns 400 for invalid barcode", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/products`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({ name: "Cable", price: 10, barcode: "ab!" }),
+      });
+
+      assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
 });
 
 describe("GET /api/products", () => {

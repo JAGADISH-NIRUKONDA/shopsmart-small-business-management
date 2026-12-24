@@ -5,6 +5,13 @@ import mongoose, {
   type Types,
 } from "mongoose";
 
+export const BARCODE_REGEX = /^[A-Za-z0-9-]{4,32}$/;
+
+export function isValidBarcode(value: string): boolean {
+  const trimmed = value.trim();
+  return BARCODE_REGEX.test(trimmed);
+}
+
 export interface IProduct extends Document {
   shopId: Types.ObjectId;
   name: string;
@@ -47,6 +54,11 @@ const productSchema = new Schema<IProduct>(
     barcode: {
       type: String,
       trim: true,
+      validate: {
+        validator: (value: string | undefined) =>
+          value === undefined || value === "" || isValidBarcode(value),
+        message: "Barcode must be 4-32 alphanumeric characters or hyphens",
+      },
     },
     description: {
       type: String,
