@@ -83,3 +83,23 @@ export function authenticateJwt(
     next(error);
   }
 }
+
+export function requireRole(...allowedRoles: UserRoleType[]) {
+  return (
+    request: AuthenticatedRequest,
+    response: Response,
+    next: NextFunction
+  ): void => {
+    if (!request.user) {
+      response.status(401).json({ error: "Authentication required" });
+      return;
+    }
+
+    if (!allowedRoles.includes(request.user.role)) {
+      response.status(403).json({ error: "Insufficient permissions" });
+      return;
+    }
+
+    next();
+  };
+}
