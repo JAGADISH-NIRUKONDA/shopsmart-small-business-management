@@ -6,12 +6,14 @@ import express from "express";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { errorHandler } from "../middleware/errorHandler.js";
+import { Category } from "../models/Category.js";
 import { Product } from "../models/Product.js";
 import { UserRole } from "../models/User.js";
 import productsRouter from "./products.js";
 
 const TEST_SECRET = "test-jwt-secret";
 const originalFind = Product.find;
+const originalCategoryFindOne = Category.findOne;
 const originalCountDocuments = Product.countDocuments;
 const originalFindOne = Product.findOne;
 const originalFindOneAndUpdate = Product.findOneAndUpdate;
@@ -35,6 +37,7 @@ function makeToken(shopId: string) {
 
 afterEach(() => {
   Product.find = originalFind;
+  Category.findOne = originalCategoryFindOne;
   Product.countDocuments = originalCountDocuments;
   Product.findOne = originalFindOne;
   Product.findOneAndUpdate = originalFindOneAndUpdate;
@@ -219,6 +222,34 @@ describe("POST /api/products", () => {
         body: JSON.stringify({ name: "Cable", price: 10, barcode: "ab!" }),
       });
 
+      assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 400 when categoryId does not exist in shop", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const categoryId = new mongoose.Types.ObjectId().toString();
+
+    Category.findOne = (() => ({
+      lean: async () => null,
+    })) as unknown as typeof Category.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/products`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({ name: "Cable", price: 10, categoryId }),
+      });
       assert.equal(res.status, 400);
     } finally {
       server.close();

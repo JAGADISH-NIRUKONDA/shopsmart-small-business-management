@@ -2,6 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import mongoose from "mongoose";
 import { z } from "zod";
 import { authenticateJwt } from "../middleware/auth.js";
+import { Category } from "../models/Category.js";
 import { Product, isValidBarcode } from "../models/Product.js";
 import { UserRole } from "../models/User.js";
 import { MAX_PRODUCT_IMAGES, saveProductImage } from "../utils/imageUpload.js";
@@ -302,6 +303,17 @@ productsRouter.post(
       const normalizedSku = parsed.data.sku
         ? normalizeSku(parsed.data.sku)
         : generateSku(parsed.data.name);
+
+      if (parsed.data.categoryId) {
+        const category = await Category.findOne({
+          _id: parsed.data.categoryId,
+          shopId,
+        }).lean();
+        if (!category) {
+          response.status(400).json({ error: "Category not found in this shop" });
+          return;
+        }
+      }
       const existing = await Product.findOne({
         shopId,
         sku: normalizedSku,
@@ -370,6 +382,17 @@ productsRouter.patch(
         ...parsed.data,
         ...(parsed.data.sku ? { sku: parsed.data.sku.toUpperCase() } : {}),
       };
+
+      if (parsed.data.categoryId) {
+        const category = await Category.findOne({
+          _id: parsed.data.categoryId,
+          shopId,
+        }).lean();
+        if (!category) {
+          response.status(400).json({ error: "Category not found in this shop" });
+          return;
+        }
+      }
 
       const product = await Product.findOneAndUpdate(
         { _id: id, shopId, isArchived: false },

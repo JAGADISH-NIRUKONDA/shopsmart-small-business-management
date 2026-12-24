@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import { z } from "zod";
 import { authenticateJwt } from "../middleware/auth.js";
 import { Category, toCategorySlug } from "../models/Category.js";
+import { Product } from "../models/Product.js";
 import { UserRole } from "../models/User.js";
 
 const objectIdSchema = z
@@ -213,6 +214,47 @@ categoriesRouter.patch(
           .json({ error: "Category with this slug already exists" });
         return;
       }
+      next(error);
+    }
+  }
+);
+
+categoriesRouter.get(
+  "/:id/products",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const id = String(request.params.id ?? "").trim();
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        response.status(400).json({ error: "Invalid category id" });
+        return;
+      }
+
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const category = await Category.findOne({ _id: id, shopId }).lean();
+      if (!category) {
+        response.status(404).json({ error: "Category not found" });
+        return;
+      }
+
+      const products = await Product.find({
+        shopId,
+        categoryId: id,
+        isArchived: false,
+      })
+        .sort({ createdAt: -1 })
+        .lean();
+
+      response.status(200).json({ category, products });
+    } catch (error) {
       next(error);
     }
   }
