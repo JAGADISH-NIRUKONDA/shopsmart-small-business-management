@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import mongoose from "mongoose";
@@ -40,6 +41,10 @@ const refreshSchema = z.object({
 
 const logoutSchema = z.object({
   refreshToken: z.string().trim().min(1).optional(),
+});
+
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().toLowerCase().email("Valid email is required"),
 });
 
 const authRouter = Router();
@@ -257,6 +262,47 @@ authRouter.post(
       });
 
       response.status(200).json({ message: "Logged out successfully" });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+authRouter.post(
+  "/forgot-password",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const parsed = forgotPasswordSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const { email } = parsed.data;
+      const user = await User.findOne({ email });
+
+      if (user && user.isActive) {
+        const rawToken = crypto.randomBytes(32).toString("hex");
+        const tokenHash = crypto
+          .createHash("sha256")
+          .update(rawToken)
+          .digest("hex");
+
+        user.passwordResetTokenHash = tokenHash;
+        user.passwordResetExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
+        await user.save();
+      }
+
+      response.status(200).json({
+        message:
+          "If an account with that email exists, a password reset link has been sent.",
+      });
     } catch (error) {
       next(error);
     }
