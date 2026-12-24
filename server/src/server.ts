@@ -19,11 +19,15 @@ import inventoryRouter from "./routes/inventory";
 import productsRouter from "./routes/products";
 
 const app = express();
+app.disable("x-powered-by");
 const port = Number(process.env.PORT ?? 5000);
 
 const allowedOrigin = process.env.CLIENT_ORIGIN ?? "http://localhost:5173";
 
 app.use((request, response, next) => {
+  response.header("X-Content-Type-Options", "nosniff");
+  response.header("X-Frame-Options", "DENY");
+  response.header("Referrer-Policy", "no-referrer");
   response.header("Access-Control-Allow-Origin", allowedOrigin);
   response.header(
     "Access-Control-Allow-Methods",
