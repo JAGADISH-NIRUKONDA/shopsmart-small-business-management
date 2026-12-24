@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
+import bcrypt from "bcryptjs";
 import express from "express";
+import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { errorHandler } from "../middleware/errorHandler.js";
 import { User, UserRole } from "../models/User.js";
@@ -11,7 +13,8 @@ interface JsonResponse {
   body: Record<string, unknown>;
 }
 
-async function postRegister(
+async function postAuth(
+  path: "/api/auth/register" | "/api/auth/login",
   payload: Record<string, unknown>
 ): Promise<JsonResponse> {
   const app = express();
@@ -23,8 +26,8 @@ async function postRegister(
 
     const req = {
       method: "POST",
-      url: "/api/auth/register",
-      originalUrl: "/api/auth/register",
+      url: path,
+      originalUrl: path,
       headers: { "content-type": "application/json" },
       body: payload,
     };
@@ -70,7 +73,7 @@ describe("POST /api/auth/register", () => {
   });
 
   it("rejects SUPER_ADMIN registration", async () => {
-    const { status, body } = await postRegister({
+    const { status, body } = await postAuth("/api/auth/register", {
       name: "Admin",
       email: "admin@shopsmart.com",
       password: "Password123!",
@@ -83,7 +86,7 @@ describe("POST /api/auth/register", () => {
   });
 
   it("requires valid shopId for allowed roles", async () => {
-    const { status, body } = await postRegister({
+    const { status, body } = await postAuth("/api/auth/register", {
       name: "Owner",
       email: "owner@shopsmart.com",
       password: "Password123!",
@@ -99,7 +102,7 @@ describe("POST /api/auth/register", () => {
       lean: async () => ({ _id: new mongoose.Types.ObjectId() }),
     })) as unknown as typeof User.findOne;
 
-    const { status, body } = await postRegister({
+    const { status, body } = await postAuth("/api/auth/register", {
       name: "Owner",
       email: "owner@shopsmart.com",
       password: "Password123!",
@@ -125,7 +128,7 @@ describe("POST /api/auth/register", () => {
       return instance;
     }) as unknown as typeof User.create;
 
-    const { status, body } = await postRegister({
+    const { status, body } = await postAuth("/api/auth/register", {
       name: "Jane Owner",
       email: "  Jane@ShopSmart.com ",
       password: "Password123!",
@@ -142,5 +145,124 @@ describe("POST /api/auth/register", () => {
     assert.equal(user.email, "jane@shopsmart.com");
     assert.equal(user.role, UserRole.SHOP_OWNER);
     assert.equal("passwordHash" in user, false);
+  });
+});
+
+describe("POST /api/auth/login", () => {
+  const originalFindOne = User.findOne.bind(User);
+  const originalJwtSecret = process.env.JWT_SECRET;
+
+  afterEach(() => {
+    User.findOne = originalFindOne;
+    process.env.JWT_SECRET = originalJwtSecret;
+  });
+
+  it("rejects missing fields with HTTP 400", async () => {
+    const { status, body } = await postAuth("/api/auth/login", {
+      email: "owner@shopsmart.com",
+    });
+
+    assert.equal(status, 400);
+    assert.equal(body.error, "Validation failed");
+  });
+
+  it("rejects unknown email with HTTP 401", async () => {
+    User.findOne = (() => ({
+      select: async () => null,
+    })) as unknown as typeof User.findOne;
+
+    const { status, body } = await postAuth("/api/auth/login", {
+      email: "unknown@shopsmart.com",
+      password: "Password123!",
+    });
+
+    assert.equal(status, 401);
+    assert.equal(body.error, "Invalid email or password");
+  });
+
+  it("rejects inactive user with HTTP 401", async () => {
+    const passwordHash = await bcrypt.hash("Password123!", 4);
+    const user = new User({
+      name: "Inactive Owner",
+      email: "inactive@shopsmart.com",
+      passwordHash,
+      role: UserRole.SHOP_OWNER,
+      shopId: new mongoose.Types.ObjectId(),
+      isActive: false,
+    });
+
+    User.findOne = (() => ({
+      select: async () => user,
+    })) as unknown as typeof User.findOne;
+
+    const { status, body } = await postAuth("/api/auth/login", {
+      email: "inactive@shopsmart.com",
+      password: "Password123!",
+    });
+
+    assert.equal(status, 401);
+    assert.equal(body.error, "Invalid email or password");
+  });
+
+  it("rejects invalid password with HTTP 401", async () => {
+    const passwordHash = await bcrypt.hash("CorrectPassword123!", 4);
+    const user = new User({
+      name: "Owner",
+      email: "owner@shopsmart.com",
+      passwordHash,
+      role: UserRole.SHOP_OWNER,
+      shopId: new mongoose.Types.ObjectId(),
+      isActive: true,
+    });
+
+    User.findOne = (() => ({
+      select: async () => user,
+    })) as unknown as typeof User.findOne;
+
+    const { status, body } = await postAuth("/api/auth/login", {
+      email: "owner@shopsmart.com",
+      password: "WrongPassword!",
+    });
+
+    assert.equal(status, 401);
+    assert.equal(body.error, "Invalid email or password");
+  });
+
+  it("returns signed JWT and safe user on successful login", async () => {
+    process.env.JWT_SECRET = "test-jwt-secret";
+    const shopId = new mongoose.Types.ObjectId();
+    const passwordHash = await bcrypt.hash("Password123!", 4);
+    const user = new User({
+      name: "Owner",
+      email: "owner@shopsmart.com",
+      passwordHash,
+      role: UserRole.SHOP_OWNER,
+      shopId,
+      isActive: true,
+    });
+
+    User.findOne = (() => ({
+      select: async () => user,
+    })) as unknown as typeof User.findOne;
+
+    const { status, body } = await postAuth("/api/auth/login", {
+      email: "  OWNER@ShopSmart.com ",
+      password: "Password123!",
+    });
+
+    assert.equal(status, 200);
+    assert.equal(typeof body.token, "string");
+
+    const decoded = jwt.verify(
+      body.token as string,
+      "test-jwt-secret"
+    ) as jwt.JwtPayload;
+    assert.equal(decoded.userId, user._id.toString());
+    assert.equal(decoded.role, UserRole.SHOP_OWNER);
+    assert.equal(decoded.shopId, shopId.toString());
+
+    const returnedUser = body.user as Record<string, unknown>;
+    assert.equal(returnedUser.email, "owner@shopsmart.com");
+    assert.equal("passwordHash" in returnedUser, false);
   });
 });
