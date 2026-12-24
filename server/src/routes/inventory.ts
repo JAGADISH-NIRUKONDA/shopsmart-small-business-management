@@ -90,6 +90,73 @@ inventoryRouter.get(
   }
 );
 
+inventoryRouter.get(
+  "/movements",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const filter: Record<string, unknown> = { shopId };
+
+      if (typeof request.query.productId === "string") {
+        const productId = request.query.productId.trim();
+        if (!mongoose.Types.ObjectId.isValid(productId)) {
+          response.status(400).json({ error: "Invalid productId" });
+          return;
+        }
+        filter.productId = productId;
+      }
+
+      if (typeof request.query.type === "string") {
+        const type = request.query.type.trim().toUpperCase();
+        if (!Object.values(StockMovementType).includes(type as (typeof StockMovementType)[keyof typeof StockMovementType])) {
+          response.status(400).json({ error: "Invalid movement type" });
+          return;
+        }
+        filter.type = type;
+      }
+
+      const rawPage = Number(request.query.page ?? 1);
+      const rawLimit = Number(request.query.limit ?? 20);
+      const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+      const limit =
+        Number.isInteger(rawLimit) && rawLimit > 0
+          ? Math.min(rawLimit, 100)
+          : 20;
+      const skip = (page - 1) * limit;
+
+      const [movements, total] = await Promise.all([
+        StockMovement.find(filter)
+          .sort({ createdAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .lean(),
+        StockMovement.countDocuments(filter),
+      ]);
+
+      response.status(200).json({
+        movements,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.ceil(total / limit),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
 inventoryRouter.post(
   "/initial",
   async (request: Request, response: Response, next: NextFunction) => {

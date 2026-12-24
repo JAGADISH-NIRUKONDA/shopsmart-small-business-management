@@ -18,6 +18,8 @@ const originalInvFindOne = Inventory.findOne;
 const originalInvFindOneAndUpdate = Inventory.findOneAndUpdate;
 const originalInvCreate = Inventory.create;
 const originalProductFindOne = Product.findOne;
+const originalMovementFind = StockMovement.find;
+const originalMovementCount = StockMovement.countDocuments;
 const originalMovementCreate = StockMovement.create;
 const originalJwtSecret = process.env.JWT_SECRET;
 
@@ -46,6 +48,8 @@ afterEach(() => {
   Inventory.findOneAndUpdate = originalInvFindOneAndUpdate;
   Inventory.create = originalInvCreate;
   Product.findOne = originalProductFindOne;
+  StockMovement.find = originalMovementFind;
+  StockMovement.countDocuments = originalMovementCount;
   StockMovement.create = originalMovementCreate;
   if (originalJwtSecret === undefined) {
     delete process.env.JWT_SECRET;
@@ -277,6 +281,57 @@ describe("POST /api/inventory/adjust", () => {
         body: JSON.stringify({ productId, quantityChange: -5 }),
       });
       assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("GET /api/inventory/movements", () => {
+  it("lists stock movement history with filters and pagination", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const productId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+
+    StockMovement.find = ((filter: Record<string, unknown>) => {
+      capturedFilter = filter;
+      return {
+        sort: () => ({
+          skip: () => ({
+            limit: () => ({
+              lean: async () => [
+                { _id: "mov-1", type: StockMovementType.ADJUSTMENT, quantityChange: -5 },
+              ],
+            }),
+          }),
+        }),
+      };
+    }) as unknown as typeof StockMovement.find;
+
+    StockMovement.countDocuments = (async () => 1) as unknown as typeof StockMovement.countDocuments;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/inventory/movements?productId=${productId}&type=ADJUSTMENT&page=1&limit=10`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      const body = (await res.json()) as {
+        movements: Array<Record<string, unknown>>;
+        pagination: { total: number };
+      };
+      assert.equal(res.status, 200);
+      assert.deepEqual(capturedFilter, {
+        shopId,
+        productId,
+        type: StockMovementType.ADJUSTMENT,
+      });
+      assert.equal(body.movements.length, 1);
+      assert.equal(body.pagination.total, 1);
     } finally {
       server.close();
     }
