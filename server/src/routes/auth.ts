@@ -52,6 +52,20 @@ const resetPasswordSchema = z.object({
   newPassword: z.string().min(8, "Password must be at least 8 characters"),
 });
 
+const updateProfileSchema = z
+  .object({
+    name: z.string().trim().min(1, "Name cannot be empty").optional(),
+    phone: z
+      .string()
+      .trim()
+      .regex(/^[+\d][\d\s\-()]{5,19}$/, "Valid phone number is required")
+      .optional(),
+  })
+  .refine(
+    (data) => data.name !== undefined || data.phone !== undefined,
+    "At least one of name or phone must be provided"
+  );
+
 const authRouter = Router();
 
 authRouter.post(
@@ -379,6 +393,60 @@ authRouter.get(
         response.status(404).json({ error: "User not found" });
         return;
       }
+
+      response.status(200).json({
+        user: {
+          userId: user._id.toString(),
+          name: user.name,
+          email: user.email,
+          ...(user.phone ? { phone: user.phone } : {}),
+          role: user.role,
+          ...(user.shopId ? { shopId: user.shopId.toString() } : {}),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+authRouter.patch(
+  "/profile",
+  authenticateJwt,
+  async (request: AuthenticatedRequest, response: Response, next: NextFunction) => {
+    try {
+      const parsed = updateProfileSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({
+          error: "Validation failed",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        });
+        return;
+      }
+
+      const userId = request.user?.userId;
+      if (!userId) {
+        response.status(401).json({ error: "Authentication required" });
+        return;
+      }
+
+      const user = await User.findById(userId);
+      if (!user) {
+        response.status(404).json({ error: "User not found" });
+        return;
+      }
+
+      if (parsed.data.name !== undefined) {
+        user.name = parsed.data.name;
+      }
+      if (parsed.data.phone !== undefined) {
+        user.phone = parsed.data.phone;
+      }
+
+      await user.save();
 
       response.status(200).json({
         user: {
