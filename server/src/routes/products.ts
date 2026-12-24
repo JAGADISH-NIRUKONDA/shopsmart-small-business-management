@@ -2,6 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import mongoose from "mongoose";
 import { z } from "zod";
 import { authenticateJwt } from "../middleware/auth.js";
+import { Brand } from "../models/Brand.js";
 import { Category } from "../models/Category.js";
 import { Product, isValidBarcode } from "../models/Product.js";
 import { UserRole } from "../models/User.js";
@@ -314,6 +315,18 @@ productsRouter.post(
           return;
         }
       }
+
+      if (parsed.data.brandId) {
+        const brand = await Brand.findOne({
+          _id: parsed.data.brandId,
+          shopId,
+        }).lean();
+        if (!brand) {
+          response.status(400).json({ error: "Brand not found in this shop" });
+          return;
+        }
+      }
+
       const existing = await Product.findOne({
         shopId,
         sku: normalizedSku,
@@ -390,6 +403,17 @@ productsRouter.patch(
         }).lean();
         if (!category) {
           response.status(400).json({ error: "Category not found in this shop" });
+          return;
+        }
+      }
+
+      if (parsed.data.brandId) {
+        const brand = await Brand.findOne({
+          _id: parsed.data.brandId,
+          shopId,
+        }).lean();
+        if (!brand) {
+          response.status(400).json({ error: "Brand not found in this shop" });
           return;
         }
       }

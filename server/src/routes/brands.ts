@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import { z } from "zod";
 import { authenticateJwt } from "../middleware/auth.js";
 import { Brand, toBrandSlug } from "../models/Brand.js";
+import { Product } from "../models/Product.js";
 import { UserRole } from "../models/User.js";
 
 const objectIdSchema = z
@@ -194,6 +195,47 @@ brandsRouter.patch(
           .json({ error: "Brand with this slug already exists" });
         return;
       }
+      next(error);
+    }
+  }
+);
+
+brandsRouter.get(
+  "/:id/products",
+  async (request: Request, response: Response, next: NextFunction) => {
+    try {
+      const id = String(request.params.id ?? "").trim();
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        response.status(400).json({ error: "Invalid brand id" });
+        return;
+      }
+
+      const queryShopId =
+        typeof request.query.shopId === "string"
+          ? request.query.shopId.trim()
+          : undefined;
+      const shopId = resolveShopId(request, queryShopId);
+      if (!shopId) {
+        response.status(400).json({ error: "Valid shopId is required" });
+        return;
+      }
+
+      const brand = await Brand.findOne({ _id: id, shopId }).lean();
+      if (!brand) {
+        response.status(404).json({ error: "Brand not found" });
+        return;
+      }
+
+      const products = await Product.find({
+        shopId,
+        brandId: id,
+        isArchived: false,
+      })
+        .sort({ createdAt: -1 })
+        .lean();
+
+      response.status(200).json({ brand, products });
+    } catch (error) {
       next(error);
     }
   }
