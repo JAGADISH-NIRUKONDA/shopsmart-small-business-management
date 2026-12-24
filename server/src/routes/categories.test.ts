@@ -7,11 +7,13 @@ import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { errorHandler } from "../middleware/errorHandler.js";
 import { Category } from "../models/Category.js";
+import { Product } from "../models/Product.js";
 import { UserRole } from "../models/User.js";
 import categoriesRouter from "./categories.js";
 
 const TEST_SECRET = "test-jwt-secret";
 const originalFind = Category.find;
+const originalProductFind = Product.find;
 const originalFindOne = Category.findOne;
 const originalFindOneAndUpdate = Category.findOneAndUpdate;
 const originalCreate = Category.create;
@@ -38,6 +40,7 @@ function makeToken(shopId: string) {
 
 afterEach(() => {
   Category.find = originalFind;
+  Product.find = originalProductFind;
   Category.findOne = originalFindOne;
   Category.findOneAndUpdate = originalFindOneAndUpdate;
   Category.create = originalCreate;
@@ -323,6 +326,49 @@ describe("PATCH /api/categories/:id", () => {
         }
       );
       assert.equal(res.status, 404);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("GET /api/categories/:id/products", () => {
+  it("lists non-archived products belonging to category", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const categoryId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+
+    Category.findOne = (() => ({
+      lean: async () => ({ _id: categoryId, shopId, name: "Electronics" }),
+    })) as unknown as typeof Category.findOne;
+
+    Product.find = ((filter: Record<string, unknown>) => {
+      capturedFilter = filter;
+      return {
+        sort: () => ({
+          lean: async () => [{ _id: "prod-1", name: "Mouse", categoryId }],
+        }),
+      };
+    }) as unknown as typeof Product.find;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/categories/${categoryId}/products`,
+        { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+      );
+      const body = (await res.json()) as { products: Array<Record<string, unknown>> };
+      assert.equal(res.status, 200);
+      assert.deepEqual(capturedFilter, {
+        shopId,
+        categoryId,
+        isArchived: false,
+      });
+      assert.equal(body.products.length, 1);
     } finally {
       server.close();
     }
