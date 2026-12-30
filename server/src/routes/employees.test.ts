@@ -21,6 +21,7 @@ import employeesRouter from "./employees.js";
 const TEST_SECRET = "test-jwt-secret";
 const originalFind = Employee.find;
 const originalCountDocuments = Employee.countDocuments;
+const originalAggregate = Employee.aggregate;
 const originalFindOne = Employee.findOne;
 const originalFindOneAndUpdate = Employee.findOneAndUpdate;
 const originalCreate = Employee.create;
@@ -54,6 +55,7 @@ function makeToken(
 afterEach(() => {
   Employee.find = originalFind;
   Employee.countDocuments = originalCountDocuments;
+  Employee.aggregate = originalAggregate;
   Employee.findOne = originalFindOne;
   Employee.findOneAndUpdate = originalFindOneAndUpdate;
   Employee.create = originalCreate;
@@ -446,11 +448,234 @@ describe("GET /api/employees", () => {
       assert.equal(res.status, 200);
       assert.deepEqual(capturedFilter, {
         shopId,
+        isDeleted: { $ne: true },
         role: EmployeeRole.ACCOUNTANT,
         isActive: true,
       });
       assert.equal(body.employees.length, 1);
       assert.equal(body.pagination.total, 1);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("supports search, advanced filters, sorting, stats, and strips sensitive fields", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const targetShopId = new mongoose.Types.ObjectId().toString();
+    let capturedFilter: Record<string, unknown> | undefined;
+    let capturedSort: Record<string, number> | undefined;
+    let capturedSkip: number | undefined;
+    let capturedLimit: number | undefined;
+
+    Employee.find = ((filter: Record<string, unknown>) => {
+      capturedFilter = filter;
+      return {
+        sort: (sort: Record<string, number>) => {
+          capturedSort = sort;
+          return {
+            skip: (skip: number) => {
+              capturedSkip = skip;
+              return {
+                limit: (limit: number) => {
+                  capturedLimit = limit;
+                  return {
+                    lean: async () => [
+                      {
+                        _id: "emp-10",
+                        shopId: targetShopId,
+                        employeeId: "EMP-010",
+                        fullName: "Neha Verma",
+                        email: "neha@shop.com",
+                        department: EmployeeDepartment.SALES,
+                        designation: "Sales Lead",
+                        employmentType: EmploymentType.FULL_TIME,
+                        status: EmployeeStatus.ACTIVE,
+                        isActive: true,
+                        basicSalary: 50000,
+                        salary: 50000,
+                        salaryFrequency: SalaryFrequency.MONTHLY,
+                        emergencyContact: { name: "Emergency" },
+                        address: { city: "Delhi" },
+                        notes: "Internal note",
+                        deletedBy: "admin-1",
+                        __v: 0,
+                      },
+                    ],
+                  };
+                },
+              };
+            },
+          };
+        },
+      };
+    }) as unknown as typeof Employee.find;
+
+    Employee.countDocuments = (async () => 25) as unknown as typeof Employee.countDocuments;
+    Employee.aggregate = (async () => [
+      {
+        statusStats: [
+          { _id: { status: EmployeeStatus.ACTIVE, isActive: true }, count: 20 },
+          { _id: { status: EmployeeStatus.INACTIVE, isActive: false }, count: 3 },
+          { _id: { status: EmployeeStatus.SUSPENDED, isActive: false }, count: 2 },
+        ],
+        departmentStats: [
+          { _id: EmployeeDepartment.SALES, count: 15 },
+          { _id: EmployeeDepartment.INVENTORY, count: 10 },
+        ],
+      },
+    ]) as unknown as typeof Employee.aggregate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const query = new URLSearchParams({
+        shopId: targetShopId,
+        q: "neha+test",
+        department: EmployeeDepartment.SALES,
+        designation: "Sales Lead",
+        employmentType: EmploymentType.FULL_TIME,
+        status: EmployeeStatus.ACTIVE,
+        minSalary: "30000",
+        maxSalary: "70000",
+        joinedFrom: "2025-01-01",
+        joinedTo: "2025-12-31",
+        sortBy: "salary",
+        sortOrder: "asc",
+        page: "2",
+        limit: "10",
+      });
+
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/employees?${query.toString()}`,
+        {
+          headers: {
+            Authorization: `Bearer ${makeToken(undefined, UserRole.SUPER_ADMIN)}`,
+          },
+        }
+      );
+
+      const body = (await res.json()) as {
+        employees: Array<Record<string, unknown>>;
+        pagination: {
+          page: number;
+          limit: number;
+          total: number;
+          totalPages: number;
+          hasNextPage: boolean;
+          hasPrevPage: boolean;
+        };
+        stats: {
+          totalEmployees: number;
+          activeCount: number;
+          inactiveCount: number;
+          statusBreakdown: Record<string, number>;
+          departmentCounts: Array<{ department: string; count: number }>;
+        };
+      };
+
+      assert.equal(res.status, 200);
+      assert.equal(capturedFilter?.shopId, targetShopId);
+      assert.deepEqual(capturedFilter?.isDeleted, { $ne: true });
+      assert.equal(capturedFilter?.department, EmployeeDepartment.SALES);
+      assert.equal(capturedFilter?.designation, "Sales Lead");
+      assert.equal(capturedFilter?.employmentType, EmploymentType.FULL_TIME);
+      assert.equal(capturedFilter?.status, EmployeeStatus.ACTIVE);
+      assert.deepEqual(capturedFilter?.salary, { $gte: 30000, $lte: 70000 });
+      assert.ok(Array.isArray(capturedFilter?.$or));
+      assert.deepEqual(capturedSort, { salary: 1 });
+      assert.equal(capturedSkip, 10);
+      assert.equal(capturedLimit, 10);
+
+      assert.equal(body.pagination.page, 2);
+      assert.equal(body.pagination.limit, 10);
+      assert.equal(body.pagination.total, 25);
+      assert.equal(body.pagination.totalPages, 3);
+      assert.equal(body.pagination.hasNextPage, true);
+      assert.equal(body.pagination.hasPrevPage, true);
+
+      assert.equal(body.stats.totalEmployees, 25);
+      assert.equal(body.stats.activeCount, 20);
+      assert.equal(body.stats.inactiveCount, 5);
+      assert.equal(body.stats.statusBreakdown.SUSPENDED, 2);
+      assert.deepEqual(body.stats.departmentCounts, [
+        { department: EmployeeDepartment.SALES, count: 15 },
+        { department: EmployeeDepartment.INVENTORY, count: 10 },
+      ]);
+
+      const returned = body.employees[0];
+      assert.equal(returned.employeeId, "EMP-010");
+      assert.equal("basicSalary" in returned, false);
+      assert.equal("salary" in returned, false);
+      assert.equal("emergencyContact" in returned, false);
+      assert.equal("address" in returned, false);
+      assert.equal("notes" in returned, false);
+      assert.equal("deletedBy" in returned, false);
+      assert.equal("__v" in returned, false);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects invalid query params, excessive page size, invalid sortBy, and unsafe operators", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const badQueries = [
+        "limit=101",
+        "page=0",
+        "sortBy=passwordHash",
+        "minSalary=50000&maxSalary=10000",
+        "joinedFrom=2025-12-31&joinedTo=2025-01-01",
+        "department[$ne]=SALES",
+        "status=UNKNOWN",
+      ];
+
+      for (const query of badQueries) {
+        const res = await fetch(
+          `http://127.0.0.1:${port}/api/employees?${query}`,
+          { headers: { Authorization: `Bearer ${makeToken(shopId)}` } }
+        );
+        assert.equal(res.status, 400, `Expected 400 for query: ${query}`);
+      }
+    } finally {
+      server.close();
+    }
+  });
+
+  it("enforces role-based access and organization isolation on GET /api/employees", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const ownerShopId = new mongoose.Types.ObjectId().toString();
+    const otherShopId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const unauth = await fetch(`http://127.0.0.1:${port}/api/employees`);
+      assert.equal(unauth.status, 401);
+
+      const forbiddenRole = await fetch(`http://127.0.0.1:${port}/api/employees`, {
+        headers: {
+          Authorization: `Bearer ${makeToken(ownerShopId, UserRole.CASHIER)}`,
+        },
+      });
+      assert.equal(forbiddenRole.status, 403);
+
+      const crossOrg = await fetch(
+        `http://127.0.0.1:${port}/api/employees?shopId=${otherShopId}`,
+        {
+          headers: {
+            Authorization: `Bearer ${makeToken(ownerShopId, UserRole.SHOP_OWNER)}`,
+          },
+        }
+      );
+      assert.equal(crossOrg.status, 403);
     } finally {
       server.close();
     }

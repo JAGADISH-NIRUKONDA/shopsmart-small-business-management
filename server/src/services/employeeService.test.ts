@@ -4,22 +4,33 @@ import mongoose from "mongoose";
 import { AuditLog } from "../models/AuditLog.js";
 import {
   Employee,
+  EmployeeDepartment,
   EmployeeRole,
   EmployeeStatus,
+  EmploymentType,
 } from "../models/Employee.js";
 import { UserRole } from "../models/User.js";
 import {
   EmployeeServiceError,
+  buildEmployeeListQuery,
+  buildEmployeeSort,
   createEmployee,
   generateUniqueEmployeeId,
   getDuplicateKeyMessage,
+  listEmployees,
 } from "./employeeService.js";
 
+const originalFind = Employee.find;
+const originalCountDocuments = Employee.countDocuments;
+const originalAggregate = Employee.aggregate;
 const originalFindOne = Employee.findOne;
 const originalCreate = Employee.create;
 const originalAuditLogCreate = AuditLog.create;
 
 afterEach(() => {
+  Employee.find = originalFind;
+  Employee.countDocuments = originalCountDocuments;
+  Employee.aggregate = originalAggregate;
   Employee.findOne = originalFindOne;
   Employee.create = originalCreate;
   AuditLog.create = originalAuditLogCreate;
@@ -163,5 +174,90 @@ describe("employeeService", () => {
       getDuplicateKeyMessage({ code: 11000, keyPattern: { employeeId: 1 } }),
       "Employee with this employee ID already exists"
     );
+  });
+
+  it("builds reusable query filters, escapes regex search, and restricts sorting", () => {
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const from = new Date("2025-01-01T00:00:00.000Z");
+    const to = new Date("2025-06-30T23:59:59.999Z");
+
+    const built = buildEmployeeListQuery(shopId, {
+      q: "emp.001*",
+      department: EmployeeDepartment.FINANCE,
+      designation: "Senior Accountant",
+      employmentType: EmploymentType.PART_TIME,
+      status: EmployeeStatus.INACTIVE,
+      minSalary: 20000,
+      maxSalary: 80000,
+      joinedFrom: from,
+      joinedTo: to,
+      sortBy: "joiningDate",
+      sortOrder: "asc",
+      page: 3,
+      limit: 500,
+    });
+
+    assert.equal(built.filter.shopId, shopId);
+    assert.deepEqual(built.filter.isDeleted, { $ne: true });
+    assert.equal(built.filter.department, EmployeeDepartment.FINANCE);
+    assert.equal(built.filter.designation, "Senior Accountant");
+    assert.equal(built.filter.employmentType, EmploymentType.PART_TIME);
+    assert.equal(built.filter.status, EmployeeStatus.INACTIVE);
+    assert.deepEqual(built.filter.salary, { $gte: 20000, $lte: 80000 });
+    assert.deepEqual(built.filter.joiningDate, { $gte: from, $lte: to });
+    assert.equal(built.limit, 100);
+    assert.equal(built.skip, 200);
+    assert.deepEqual(built.sort, { joiningDate: 1 });
+    assert.deepEqual(buildEmployeeSort("name", "desc"), { name: -1 });
+    assert.deepEqual(buildEmployeeSort("salary", "asc"), { salary: 1 });
+  });
+
+  it("lists sanitized employees with stats via listEmployees", async () => {
+    const shopId = new mongoose.Types.ObjectId().toString();
+
+    Employee.find = (() => ({
+      sort: () => ({
+        skip: () => ({
+          limit: () => ({
+            lean: async () => [
+              {
+                _id: "e-1",
+                employeeId: "EMP-1",
+                fullName: "Riya",
+                email: "riya@shop.com",
+                basicSalary: 45000,
+                address: { city: "Mumbai" },
+              },
+            ],
+          }),
+        }),
+      }),
+    })) as unknown as typeof Employee.find;
+    Employee.countDocuments = (async () => 1) as unknown as typeof Employee.countDocuments;
+    Employee.aggregate = (async () => [
+      {
+        statusStats: [
+          { _id: { status: EmployeeStatus.ACTIVE, isActive: true }, count: 1 },
+        ],
+        departmentStats: [{ _id: null, count: 1 }],
+      },
+    ]) as unknown as typeof Employee.aggregate;
+
+    const result = await listEmployees(
+      { page: 1, limit: 20 },
+      {
+        userId: new mongoose.Types.ObjectId().toString(),
+        role: UserRole.SHOP_OWNER,
+        shopId,
+      }
+    );
+
+    assert.equal(result.employees.length, 1);
+    assert.equal("basicSalary" in result.employees[0], false);
+    assert.equal("address" in result.employees[0], false);
+    assert.equal(result.stats.activeCount, 1);
+    assert.deepEqual(result.stats.departmentCounts, [
+      { department: "UNASSIGNED", count: 1 },
+    ]);
   });
 });
