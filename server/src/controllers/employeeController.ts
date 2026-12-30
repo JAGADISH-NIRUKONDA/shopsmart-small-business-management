@@ -24,6 +24,7 @@ import {
   createEmployee,
   getEmployeeById,
   listEmployees,
+  updateEmployee,
   type EmployeeSortField,
   type SortOrder,
 } from "../services/employeeService.js";
@@ -557,54 +558,261 @@ export async function listEmployeesController(
   }
 }
 
+export const PROTECTED_EMPLOYEE_UPDATE_FIELDS: ReadonlySet<string> = new Set([
+  "_id",
+  "id",
+  "shopId",
+  "employeeId",
+  "employeeCode",
+  "userId",
+  "isDeleted",
+  "deletedAt",
+  "deletedBy",
+  "createdAt",
+  "updatedAt",
+  "status",
+  "isActive",
+  "role",
+]);
+
+export const updateEmployeeRequestSchema = z
+  .object({
+    fullName: nameSchema.optional(),
+    name: nameSchema.optional(),
+    email: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .refine(
+        (value) => isValidEmployeeEmail(value),
+        "Valid email is required"
+      )
+      .optional(),
+    phone: optionalPhoneSchema.optional(),
+    department: z
+      .string()
+      .trim()
+      .min(2, "Department must be at least 2 characters")
+      .max(
+        EMPLOYEE_VALIDATION.MAX_FIELD_LENGTH,
+        "Department cannot exceed 100 characters"
+      )
+      .optional(),
+    designation: z
+      .string()
+      .trim()
+      .min(2, "Designation must be at least 2 characters")
+      .max(
+        EMPLOYEE_VALIDATION.MAX_FIELD_LENGTH,
+        "Designation cannot exceed 100 characters"
+      )
+      .optional(),
+    employmentType: z
+      .enum(
+        EMPLOYMENT_TYPES as unknown as [
+          EmploymentTypeValue,
+          ...EmploymentTypeValue[],
+        ]
+      )
+      .optional(),
+    joiningDate: joiningDateSchema.optional(),
+    basicSalary: salarySchema.optional(),
+    salary: salarySchema.optional(),
+    salaryFrequency: z
+      .enum(
+        SALARY_FREQUENCIES as unknown as [
+          SalaryFrequencyType,
+          ...SalaryFrequencyType[],
+        ]
+      )
+      .optional(),
+    reportingManager: objectIdSchema.nullable().optional(),
+    emergencyContact: emergencyContactSchema.optional(),
+    address: addressSchema.optional(),
+    skills: z.array(z.string().trim().min(1)).optional(),
+    qualifications: z.array(qualificationSchema).optional(),
+    notes: z
+      .string()
+      .trim()
+      .max(
+        EMPLOYEE_VALIDATION.MAX_NOTES_LENGTH,
+        "Notes cannot exceed 2000 characters"
+      )
+      .optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (Object.keys(data).length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: [],
+        message: "At least one field is required to update",
+      });
+    }
+
+    if (
+      data.fullName !== undefined &&
+      data.name !== undefined &&
+      data.fullName !== data.name
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["fullName"],
+        message: "fullName and name must match when both are provided",
+      });
+    }
+
+    if (
+      data.basicSalary !== undefined &&
+      data.salary !== undefined &&
+      data.basicSalary !== data.salary
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["basicSalary"],
+        message: "basicSalary and salary must match when both are provided",
+      });
+    }
+  });
+
+function validateIdAndShopQuery(
+  request: Request,
+  response: Response
+): { id: string; queryShopId?: string } | null {
+  if (!request.user) {
+    response.status(401).json({ error: "Authentication required" });
+    return null;
+  }
+
+  const id = String(request.params.id ?? "").trim();
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    response.status(400).json({ error: "Invalid employee id" });
+    return null;
+  }
+
+  const unsafeParam = findUnsafeQueryOperator(
+    request.query as Record<string, unknown>
+  );
+  if (unsafeParam) {
+    response.status(400).json({
+      error: "Validation failed",
+      details: [
+        {
+          path: unsafeParam,
+          message: "Unsafe or unsupported query operator",
+        },
+      ],
+    });
+    return null;
+  }
+
+  const queryShopId =
+    typeof request.query.shopId === "string"
+      ? request.query.shopId.trim()
+      : undefined;
+
+  if (
+    queryShopId !== undefined &&
+    !mongoose.Types.ObjectId.isValid(queryShopId)
+  ) {
+    response.status(400).json({ error: "Valid shopId is required" });
+    return null;
+  }
+
+  return { id, queryShopId };
+}
+
 export async function getEmployeeDetailsController(
   request: Request,
   response: Response,
   next: NextFunction
 ): Promise<void> {
   try {
-    if (!request.user) {
-      response.status(401).json({ error: "Authentication required" });
+    const context = validateIdAndShopQuery(request, response);
+    if (!context || !request.user) {
       return;
     }
 
-    const id = String(request.params.id ?? "").trim();
-    if (!mongoose.Types.ObjectId.isValid(id)) {
-      response.status(400).json({ error: "Invalid employee id" });
-      return;
-    }
-
-    const unsafeParam = findUnsafeQueryOperator(
-      request.query as Record<string, unknown>
+    const result = await getEmployeeById(
+      context.id,
+      request.user,
+      context.queryShopId
     );
-    if (unsafeParam) {
+    response.status(200).json(result);
+  } catch (error) {
+    handleEmployeeControllerError(error, response, next);
+  }
+}
+
+export async function updateEmployeeController(
+  request: Request,
+  response: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const context = validateIdAndShopQuery(request, response);
+    if (!context || !request.user) {
+      return;
+    }
+
+    const rawBody = request.body;
+    if (
+      typeof rawBody !== "object" ||
+      rawBody === null ||
+      Array.isArray(rawBody)
+    ) {
       response.status(400).json({
         error: "Validation failed",
-        details: [
-          {
-            path: unsafeParam,
-            message: "Unsafe or unsupported query operator",
-          },
-        ],
+        details: [{ path: "", message: "Request body must be a JSON object" }],
       });
       return;
     }
 
-    const queryShopId =
-      typeof request.query.shopId === "string"
-        ? request.query.shopId.trim()
-        : undefined;
+    const protectedAttempts = Object.keys(
+      rawBody as Record<string, unknown>
+    ).filter((key) => PROTECTED_EMPLOYEE_UPDATE_FIELDS.has(key));
 
-    if (
-      queryShopId !== undefined &&
-      !mongoose.Types.ObjectId.isValid(queryShopId)
-    ) {
-      response.status(400).json({ error: "Valid shopId is required" });
+    if (protectedAttempts.length > 0) {
+      response.status(400).json({
+        error: "Validation failed",
+        details: protectedAttempts.map((field) => ({
+          path: field,
+          message: `Protected field '${field}' cannot be modified via this endpoint`,
+        })),
+      });
       return;
     }
 
-    const result = await getEmployeeById(id, request.user, queryShopId);
-    response.status(200).json(result);
+    const parsed = updateEmployeeRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      response.status(400).json({
+        error: "Validation failed",
+        details: parsed.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+        })),
+      });
+      return;
+    }
+
+    const result = await updateEmployee(
+      context.id,
+      parsed.data,
+      request.user,
+      context.queryShopId,
+      {
+        ipAddress: request.ip,
+        userAgent: request.get("user-agent"),
+      }
+    );
+
+    response.status(200).json({
+      message: "Employee updated successfully",
+      employee: result.employee,
+      changes: result.changes,
+      updatedAt: result.updatedAt,
+      updatedBy: result.updatedBy,
+    });
   } catch (error) {
     handleEmployeeControllerError(error, response, next);
   }

@@ -274,44 +274,87 @@ function normalizeSkills(skills?: string[]): string[] | undefined {
 
 async function validateReportingManager(
   shopId: string,
-  reportingManagerId: string
+  reportingManagerId: string,
+  employeeObjectId?: string
 ): Promise<void> {
-  const manager = (await Employee.findOne({
-    _id: reportingManagerId,
-    shopId,
-  }).lean()) as
-    | {
-        _id?: unknown;
-        status?: EmployeeStatusType;
-        isActive?: boolean;
-        isDeleted?: boolean;
-      }
-    | null;
-
-  if (!manager || manager.isDeleted === true) {
+  if (employeeObjectId && reportingManagerId === employeeObjectId) {
     throw new EmployeeServiceError(
       400,
-      "Reporting manager not found in this organization"
+      "Employee cannot report to themselves"
     );
   }
 
-  if (
-    (manager.status !== undefined &&
-      manager.status !== EmployeeStatus.ACTIVE) ||
-    manager.isActive === false
-  ) {
-    throw new EmployeeServiceError(
-      400,
-      "Reporting manager must be an active employee"
-    );
+  const MAX_REPORTING_DEPTH = 20;
+  const visited = new Set<string>();
+  if (employeeObjectId) {
+    visited.add(employeeObjectId);
+  }
+
+  let currentId: string | undefined = reportingManagerId;
+  let depth = 0;
+
+  while (currentId && depth < MAX_REPORTING_DEPTH) {
+    if (visited.has(currentId)) {
+      throw new EmployeeServiceError(
+        400,
+        "Circular reporting relationship detected"
+      );
+    }
+    visited.add(currentId);
+
+    const manager = (await Employee.findOne({
+      _id: currentId,
+      shopId,
+    }).lean()) as
+      | {
+          _id?: unknown;
+          status?: EmployeeStatusType;
+          isActive?: boolean;
+          isDeleted?: boolean;
+          reportingManager?: unknown;
+        }
+      | null;
+
+    if (depth === 0) {
+      if (!manager || manager.isDeleted === true) {
+        throw new EmployeeServiceError(
+          400,
+          "Reporting manager not found in this organization"
+        );
+      }
+
+      if (
+        (manager.status !== undefined &&
+          manager.status !== EmployeeStatus.ACTIVE) ||
+        manager.isActive === false
+      ) {
+        throw new EmployeeServiceError(
+          400,
+          "Reporting manager must be an active employee"
+        );
+      }
+    } else if (!manager || manager.isDeleted === true) {
+      break;
+    }
+
+    currentId = manager.reportingManager
+      ? String(manager.reportingManager)
+      : undefined;
+    depth += 1;
   }
 }
 
-async function recordEmployeeCreatedAudit(
-  actor: AuthenticatedUser,
-  shopId: string,
-  employeeRecord: Record<string, unknown>,
-  auditContext: RequestAuditContext
+interface EmployeeAuditEntryInput {
+  actor: AuthenticatedUser;
+  action: "EMPLOYEE_CREATED" | "EMPLOYEE_UPDATED";
+  resourceId?: string;
+  description: string;
+  auditContext: RequestAuditContext;
+  metadata: Record<string, unknown>;
+}
+
+async function writeEmployeeAuditLog(
+  entry: EmployeeAuditEntryInput
 ): Promise<void> {
   // Skip unmocked Mongoose persistence when running DB-less unit tests to avoid 10s buffering timeouts.
   if (
@@ -321,10 +364,36 @@ async function recordEmployeeCreatedAudit(
     return;
   }
 
-  const actorObjectId = mongoose.Types.ObjectId.isValid(actor.userId)
-    ? new mongoose.Types.ObjectId(actor.userId)
+  const actorObjectId = mongoose.Types.ObjectId.isValid(entry.actor.userId)
+    ? new mongoose.Types.ObjectId(entry.actor.userId)
     : undefined;
 
+  try {
+    await AuditLog.create({
+      ...(actorObjectId ? { actor: actorObjectId } : {}),
+      action: entry.action,
+      resource: "Employee",
+      ...(entry.resourceId ? { resourceId: entry.resourceId } : {}),
+      description: entry.description,
+      ...(entry.auditContext.ipAddress
+        ? { ipAddress: entry.auditContext.ipAddress }
+        : {}),
+      ...(entry.auditContext.userAgent
+        ? { userAgent: entry.auditContext.userAgent }
+        : {}),
+      metadata: entry.metadata,
+    });
+  } catch (error) {
+    console.error("Failed to create employee audit log:", error);
+  }
+}
+
+async function recordEmployeeCreatedAudit(
+  actor: AuthenticatedUser,
+  shopId: string,
+  employeeRecord: Record<string, unknown>,
+  auditContext: RequestAuditContext
+): Promise<void> {
   const resourceId =
     employeeRecord._id !== undefined ? String(employeeRecord._id) : undefined;
   const employeeId = String(
@@ -334,27 +403,21 @@ async function recordEmployeeCreatedAudit(
     employeeRecord.fullName ?? employeeRecord.name ?? ""
   );
 
-  try {
-    await AuditLog.create({
-      ...(actorObjectId ? { actor: actorObjectId } : {}),
-      action: "EMPLOYEE_CREATED",
-      resource: "Employee",
-      ...(resourceId ? { resourceId } : {}),
-      description: `Created employee ${employeeId} (${fullName})`,
-      ...(auditContext.ipAddress ? { ipAddress: auditContext.ipAddress } : {}),
-      ...(auditContext.userAgent ? { userAgent: auditContext.userAgent } : {}),
-      metadata: {
-        shopId,
-        employeeId,
-        role: employeeRecord.role,
-        employmentType: employeeRecord.employmentType,
-        department: employeeRecord.department ?? "",
-        status: employeeRecord.status,
-      },
-    });
-  } catch (error) {
-    console.error("Failed to create employee audit log:", error);
-  }
+  await writeEmployeeAuditLog({
+    actor,
+    action: "EMPLOYEE_CREATED",
+    resourceId,
+    description: `Created employee ${employeeId} (${fullName})`,
+    auditContext,
+    metadata: {
+      shopId,
+      employeeId,
+      role: employeeRecord.role,
+      employmentType: employeeRecord.employmentType,
+      department: employeeRecord.department ?? "",
+      status: employeeRecord.status,
+    },
+  });
 }
 
 export async function createEmployee(
@@ -1341,4 +1404,327 @@ export async function getEmployeeById(
   return serializeEmployeeDetails(rawEmployee, {
     includeSalary: canAccessEmployeeSalary(actor.role),
   });
+}
+
+export interface UpdateEmployeeInput {
+  fullName?: string;
+  name?: string;
+  email?: string;
+  phone?: string;
+  department?: string;
+  designation?: string;
+  employmentType?: EmploymentTypeValue;
+  joiningDate?: Date | string;
+  basicSalary?: number;
+  salary?: number;
+  salaryFrequency?: SalaryFrequencyType;
+  reportingManager?: string | null;
+  emergencyContact?: IEmergencyContact;
+  address?: IEmployeeAddress;
+  skills?: string[];
+  qualifications?: IEmployeeQualification[];
+  notes?: string;
+}
+
+export interface EmployeeFieldChange {
+  field: string;
+  previousValue: unknown;
+  newValue: unknown;
+}
+
+export interface UpdateEmployeeResult {
+  employee: Record<string, unknown>;
+  changes: EmployeeFieldChange[];
+  updatedAt: string;
+  updatedBy: string;
+}
+
+function normalizeComparableValue(value: unknown): unknown {
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (value instanceof mongoose.Types.ObjectId) {
+    return value.toString();
+  }
+  if (Array.isArray(value)) {
+    return value.map(normalizeComparableValue);
+  }
+  if (value && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      sorted[key] = normalizeComparableValue(
+        (value as Record<string, unknown>)[key]
+      );
+    }
+    return sorted;
+  }
+  return value ?? null;
+}
+
+export function computeEmployeeFieldChanges(
+  existing: Record<string, unknown>,
+  updates: Record<string, unknown>
+): EmployeeFieldChange[] {
+  const trackedFields: Array<{
+    key: string;
+    existingKey?: string;
+  }> = [
+    { key: "fullName", existingKey: "fullName" },
+    { key: "email" },
+    { key: "phone" },
+    { key: "department" },
+    { key: "designation" },
+    { key: "employmentType" },
+    { key: "joiningDate" },
+    { key: "basicSalary", existingKey: "basicSalary" },
+    { key: "salaryFrequency" },
+    { key: "reportingManager" },
+    { key: "emergencyContact" },
+    { key: "address" },
+    { key: "skills" },
+    { key: "qualifications" },
+    { key: "notes" },
+  ];
+
+  const changes: EmployeeFieldChange[] = [];
+
+  for (const { key, existingKey } of trackedFields) {
+    if (!(key in updates)) {
+      continue;
+    }
+
+    const prevRaw =
+      key === "fullName"
+        ? existing.fullName ?? existing.name
+        : key === "basicSalary"
+          ? existing.basicSalary ?? existing.salary
+          : existing[existingKey ?? key];
+
+    const nextRaw = updates[key];
+
+    const prevNorm = normalizeComparableValue(prevRaw);
+    const nextNorm = normalizeComparableValue(nextRaw);
+
+    if (JSON.stringify(prevNorm) !== JSON.stringify(nextNorm)) {
+      changes.push({
+        field: key,
+        previousValue: prevNorm,
+        newValue: nextNorm,
+      });
+    }
+  }
+
+  return changes;
+}
+
+export async function updateEmployee(
+  employeeObjectId: string,
+  input: UpdateEmployeeInput,
+  actor: AuthenticatedUser,
+  requestedShopId?: string,
+  auditContext: RequestAuditContext = {}
+): Promise<UpdateEmployeeResult> {
+  if (!mongoose.Types.ObjectId.isValid(employeeObjectId)) {
+    throw new EmployeeServiceError(400, "Invalid employee id");
+  }
+
+  const shopId = resolveOrganizationShopId(actor, requestedShopId, "access");
+
+  const touchesSalary =
+    input.basicSalary !== undefined ||
+    input.salary !== undefined ||
+    input.salaryFrequency !== undefined;
+
+  if (touchesSalary && !canAccessEmployeeSalary(actor.role)) {
+    throw new EmployeeServiceError(
+      403,
+      "Insufficient permissions to update employee salary"
+    );
+  }
+
+  const existing = (await Employee.findOne({
+    _id: employeeObjectId,
+    shopId,
+    isDeleted: { $ne: true },
+  }).lean()) as Record<string, unknown> | null;
+
+  if (!existing || existing.isDeleted === true) {
+    throw new EmployeeServiceError(404, "Employee not found");
+  }
+
+  const updates: Record<string, unknown> = {};
+
+  if (input.fullName !== undefined || input.name !== undefined) {
+    const normalizedName = normalizeOptionalString(input.fullName ?? input.name);
+    if (!normalizedName) {
+      throw new EmployeeServiceError(400, "Validation failed", [
+        { path: "fullName", message: "Full name cannot be empty" },
+      ]);
+    }
+    updates.fullName = normalizedName;
+    updates.name = normalizedName;
+  }
+
+  if (input.email !== undefined) {
+    const normalizedEmail = normalizeEmployeeEmail(input.email);
+    if (!isValidEmployeeEmail(normalizedEmail)) {
+      throw new EmployeeServiceError(400, "Validation failed", [
+        { path: "email", message: "Valid email is required" },
+      ]);
+    }
+
+    if (normalizedEmail !== existing.email) {
+      const duplicate = await Employee.findOne({
+        shopId,
+        _id: { $ne: employeeObjectId },
+        email: normalizedEmail,
+        isDeleted: { $ne: true },
+      }).lean();
+
+      if (duplicate) {
+        throw new EmployeeServiceError(
+          409,
+          "Employee with this email already exists"
+        );
+      }
+    }
+
+    updates.email = normalizedEmail;
+  }
+
+  if (input.phone !== undefined) {
+    updates.phone = input.phone.trim();
+  }
+
+  if (input.department !== undefined) {
+    updates.department = input.department.trim();
+  }
+
+  if (input.designation !== undefined) {
+    updates.designation = input.designation.trim();
+  }
+
+  if (input.employmentType !== undefined) {
+    updates.employmentType = input.employmentType;
+  }
+
+  if (input.joiningDate !== undefined) {
+    const parsedDate =
+      input.joiningDate instanceof Date
+        ? input.joiningDate
+        : new Date(input.joiningDate);
+    if (Number.isNaN(parsedDate.getTime())) {
+      throw new EmployeeServiceError(400, "Validation failed", [
+        { path: "joiningDate", message: "Valid joining date is required" },
+      ]);
+    }
+    updates.joiningDate = parsedDate;
+  }
+
+  if (input.basicSalary !== undefined || input.salary !== undefined) {
+    const resolvedSalary = input.basicSalary ?? input.salary;
+    if (
+      resolvedSalary === undefined ||
+      !Number.isFinite(resolvedSalary) ||
+      resolvedSalary < 0
+    ) {
+      throw new EmployeeServiceError(400, "Validation failed", [
+        { path: "basicSalary", message: "Salary cannot be negative" },
+      ]);
+    }
+    updates.basicSalary = resolvedSalary;
+    updates.salary = resolvedSalary;
+  }
+
+  if (input.salaryFrequency !== undefined) {
+    updates.salaryFrequency = input.salaryFrequency;
+  }
+
+  if (input.reportingManager !== undefined) {
+    if (input.reportingManager === null) {
+      updates.reportingManager = null;
+    } else {
+      await validateReportingManager(
+        shopId,
+        input.reportingManager,
+        employeeObjectId
+      );
+      updates.reportingManager = input.reportingManager;
+    }
+  }
+
+  if (input.emergencyContact !== undefined) {
+    updates.emergencyContact = input.emergencyContact;
+  }
+
+  if (input.address !== undefined) {
+    updates.address = input.address;
+  }
+
+  if (input.skills !== undefined) {
+    updates.skills = normalizeSkills(input.skills) ?? [];
+  }
+
+  if (input.qualifications !== undefined) {
+    updates.qualifications = input.qualifications;
+  }
+
+  if (input.notes !== undefined) {
+    updates.notes = input.notes.trim();
+  }
+
+  if (Object.keys(updates).length === 0) {
+    throw new EmployeeServiceError(
+      400,
+      "At least one updatable field is required"
+    );
+  }
+
+  const updateTimestamp = new Date();
+  updates.updatedAt = updateTimestamp;
+
+  const changes = computeEmployeeFieldChanges(existing, updates);
+
+  try {
+    const updated = (await Employee.findOneAndUpdate(
+      { _id: employeeObjectId, shopId, isDeleted: { $ne: true } },
+      { $set: updates },
+      { new: true, runValidators: true }
+    ).lean()) as Record<string, unknown> | null;
+
+    if (!updated) {
+      throw new EmployeeServiceError(404, "Employee not found");
+    }
+
+    const employeeCode = String(
+      updated.employeeId ?? updated.employeeCode ?? employeeObjectId
+    );
+    await writeEmployeeAuditLog({
+      actor,
+      action: "EMPLOYEE_UPDATED",
+      resourceId: employeeObjectId,
+      description: `Updated employee ${employeeCode} (${changes.map((c) => c.field).join(", ") || "no value changes"})`,
+      auditContext,
+      metadata: {
+        shopId,
+        employeeId: employeeCode,
+        updatedAt: updateTimestamp.toISOString(),
+        updatedBy: actor.userId,
+        changedFields: changes.map((c) => c.field),
+        changes,
+      },
+    });
+
+    return {
+      employee: sanitizeEmployee(updated),
+      changes,
+      updatedAt: updateTimestamp.toISOString(),
+      updatedBy: actor.userId,
+    };
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      throw new EmployeeServiceError(409, getDuplicateKeyMessage(error));
+    }
+    throw error;
+  }
 }
