@@ -949,12 +949,28 @@ describe("GET /api/employees/:id", () => {
 });
 
 describe("PATCH /api/employees/:id", () => {
-  it("updates an employee scoped to shop", async () => {
+  it("updates an employee scoped to shop, tracks field changes, and logs audit history", async () => {
     process.env.JWT_SECRET = TEST_SECRET;
     const shopId = new mongoose.Types.ObjectId().toString();
     const employeeId = new mongoose.Types.ObjectId().toString();
+    const actorId = new mongoose.Types.ObjectId().toString();
     let capturedFilter: Record<string, unknown> | undefined;
     let capturedUpdate: Record<string, unknown> | undefined;
+    let capturedAudit: Record<string, unknown> | undefined;
+
+    Employee.findOne = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        employeeId: "EMP-100",
+        fullName: "Riya Sharma",
+        name: "Riya Sharma",
+        email: "riya@shop.com",
+        designation: "Accountant",
+        basicSalary: 40000,
+        salary: 40000,
+      }),
+    })) as unknown as typeof Employee.findOne;
 
     Employee.findOneAndUpdate = ((
       filter: Record<string, unknown>,
@@ -963,9 +979,22 @@ describe("PATCH /api/employees/:id", () => {
       capturedFilter = filter;
       capturedUpdate = update;
       return {
-        lean: async () => ({ _id: employeeId, shopId, designation: "Lead Accountant" }),
+        lean: async () => ({
+          _id: employeeId,
+          shopId,
+          employeeId: "EMP-100",
+          fullName: "Riya Sharma",
+          designation: "Lead Accountant",
+          basicSalary: 55000,
+          salary: 55000,
+        }),
       };
     }) as unknown as typeof Employee.findOneAndUpdate;
+
+    AuditLog.create = (async (entry: Record<string, unknown>) => {
+      capturedAudit = entry;
+      return entry;
+    }) as unknown as typeof AuditLog.create;
 
     const server = createApp().listen(0);
     await once(server, "listening");
@@ -978,16 +1007,47 @@ describe("PATCH /api/employees/:id", () => {
           method: "PATCH",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${makeToken(shopId)}`,
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SHOP_OWNER, actorId)}`,
           },
           body: JSON.stringify({ designation: "Lead Accountant", salary: 55000 }),
         }
       );
+
+      const body = (await res.json()) as {
+        message: string;
+        employee: Record<string, unknown>;
+        changes: Array<{ field: string; previousValue: unknown; newValue: unknown }>;
+        updatedAt: string;
+        updatedBy: string;
+      };
+
       assert.equal(res.status, 200);
-      assert.deepEqual(capturedFilter, { _id: employeeId, shopId });
-      assert.deepEqual(capturedUpdate, {
-        $set: { designation: "Lead Accountant", salary: 55000 },
+      assert.equal(body.message, "Employee updated successfully");
+      assert.deepEqual(capturedFilter, {
+        _id: employeeId,
+        shopId,
+        isDeleted: { $ne: true },
       });
+      const setPayload = (capturedUpdate as { $set: Record<string, unknown> }).$set;
+      assert.equal(setPayload.designation, "Lead Accountant");
+      assert.equal(setPayload.basicSalary, 55000);
+      assert.equal(setPayload.salary, 55000);
+      assert.ok(setPayload.updatedAt instanceof Date);
+      assert.equal(body.updatedBy, actorId);
+      assert.equal(body.changes.length, 2);
+      assert.deepEqual(body.changes[0], {
+        field: "designation",
+        previousValue: "Accountant",
+        newValue: "Lead Accountant",
+      });
+      assert.deepEqual(body.changes[1], {
+        field: "basicSalary",
+        previousValue: 40000,
+        newValue: 55000,
+      });
+      assert.equal(capturedAudit?.action, "EMPLOYEE_UPDATED");
+      assert.equal(capturedAudit?.resourceId, employeeId);
+      assert.equal(String(capturedAudit?.actor), actorId);
     } finally {
       server.close();
     }
@@ -998,6 +1058,7 @@ describe("PATCH /api/employees/:id", () => {
     const shopId = new mongoose.Types.ObjectId().toString();
     const employeeId = new mongoose.Types.ObjectId().toString();
 
+    Employee.findOne = (() => ({ lean: async () => null })) as unknown as typeof Employee.findOne;
     Employee.findOneAndUpdate = (() => ({ lean: async () => null })) as unknown as typeof Employee.findOneAndUpdate;
 
     const server = createApp().listen(0);
@@ -1030,6 +1091,220 @@ describe("PATCH /api/employees/:id", () => {
         }
       );
       assert.equal(missing.status, 404);
+
+      const badId = await fetch(
+        `http://127.0.0.1:${port}/api/employees/not-an-id`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ phone: "9876543210" }),
+        }
+      );
+      assert.equal(badId.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects modification of protected fields including status, role, employeeId, and shopId", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      for (const payload of [
+        { status: EmployeeStatus.RESIGNED },
+        { isActive: false },
+        { role: EmployeeRole.MANAGER },
+        { employeeId: "EMP-999" },
+        { shopId: new mongoose.Types.ObjectId().toString() },
+        { isDeleted: true },
+      ]) {
+        const res = await fetch(
+          `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${makeToken(shopId)}`,
+            },
+            body: JSON.stringify(payload),
+          }
+        );
+        assert.equal(res.status, 400);
+      }
+    } finally {
+      server.close();
+    }
+  });
+
+  it("enforces role-based permissions for salary updates, organization isolation, and unauthorized roles", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const otherShopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+
+    Employee.findOne = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        employeeId: "EMP-200",
+        fullName: "Neha",
+        email: "neha@shop.com",
+      }),
+    })) as unknown as typeof Employee.findOne;
+
+    Employee.findOneAndUpdate = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        employeeId: "EMP-200",
+        fullName: "Neha",
+        department: EmployeeDepartment.SALES,
+      }),
+    })) as unknown as typeof Employee.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const salaryDenied = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SALES_MANAGER)}`,
+          },
+          body: JSON.stringify({ basicSalary: 90000 }),
+        }
+      );
+      assert.equal(salaryDenied.status, 403);
+
+      const nonSalaryAllowed = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SALES_MANAGER)}`,
+          },
+          body: JSON.stringify({ department: EmployeeDepartment.SALES }),
+        }
+      );
+      assert.equal(nonSalaryAllowed.status, 200);
+
+      const forbiddenRole = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId, UserRole.CASHIER)}`,
+          },
+          body: JSON.stringify({ phone: "+91 9876543210" }),
+        }
+      );
+      assert.equal(forbiddenRole.status, 403);
+
+      const crossOrg = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}?shopId=${otherShopId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SHOP_OWNER)}`,
+          },
+          body: JSON.stringify({ phone: "+91 9876543210" }),
+        }
+      );
+      assert.equal(crossOrg.status, 403);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("prevents duplicate emails and circular reporting managers on update", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+    const managerA = new mongoose.Types.ObjectId().toString();
+    const managerB = new mongoose.Types.ObjectId().toString();
+
+    Employee.findOne = ((filter: Record<string, unknown>) => ({
+      lean: async () => {
+        if (filter.email === "taken@shop.com") {
+          return { _id: "other-emp", email: "taken@shop.com" };
+        }
+        if (filter._id === employeeId) {
+          return {
+            _id: employeeId,
+            shopId,
+            email: "current@shop.com",
+          };
+        }
+        if (filter._id === managerA) {
+          return {
+            _id: managerA,
+            shopId,
+            status: EmployeeStatus.ACTIVE,
+            isActive: true,
+            reportingManager: managerB,
+          };
+        }
+        if (filter._id === managerB) {
+          return {
+            _id: managerB,
+            shopId,
+            status: EmployeeStatus.ACTIVE,
+            isActive: true,
+            reportingManager: employeeId,
+          };
+        }
+        return null;
+      },
+    })) as unknown as typeof Employee.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const duplicateEmail = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ email: "Taken@Shop.com" }),
+        }
+      );
+      assert.equal(duplicateEmail.status, 409);
+
+      const circularManager = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ reportingManager: managerA }),
+        }
+      );
+      const circularBody = (await circularManager.json()) as { error: string };
+      assert.equal(circularManager.status, 400);
+      assert.match(circularBody.error, /circular/i);
     } finally {
       server.close();
     }

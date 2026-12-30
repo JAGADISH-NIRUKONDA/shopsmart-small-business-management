@@ -16,17 +16,20 @@ import {
   buildEmployeeSort,
   calculateProfileCompleteness,
   calculateServiceDuration,
+  computeEmployeeFieldChanges,
   createEmployee,
   generateUniqueEmployeeId,
   getDuplicateKeyMessage,
   listEmployees,
   serializeEmployeeDetails,
+  updateEmployee,
 } from "./employeeService.js";
 
 const originalFind = Employee.find;
 const originalCountDocuments = Employee.countDocuments;
 const originalAggregate = Employee.aggregate;
 const originalFindOne = Employee.findOne;
+const originalFindOneAndUpdate = Employee.findOneAndUpdate;
 const originalCreate = Employee.create;
 const originalAuditLogCreate = AuditLog.create;
 
@@ -35,6 +38,7 @@ afterEach(() => {
   Employee.countDocuments = originalCountDocuments;
   Employee.aggregate = originalAggregate;
   Employee.findOne = originalFindOne;
+  Employee.findOneAndUpdate = originalFindOneAndUpdate;
   Employee.create = originalCreate;
   AuditLog.create = originalAuditLogCreate;
 });
@@ -319,5 +323,83 @@ describe("employeeService", () => {
     });
     assert.equal("salary" in withoutSalary.employmentSummary, false);
     assert.equal("basicSalary" in withoutSalary.employee, false);
+  });
+
+  it("computes field changes accurately and updates employee with audit trail", async () => {
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+    const actorId = new mongoose.Types.ObjectId().toString();
+
+    const changes = computeEmployeeFieldChanges(
+      {
+        fullName: "Riya Sharma",
+        department: EmployeeDepartment.SALES,
+        skills: ["POS"],
+      },
+      {
+        fullName: "Riya Sharma",
+        department: EmployeeDepartment.FINANCE,
+        skills: ["POS", "Excel"],
+      }
+    );
+    assert.equal(changes.length, 2);
+    assert.deepEqual(changes[0], {
+      field: "department",
+      previousValue: EmployeeDepartment.SALES,
+      newValue: EmployeeDepartment.FINANCE,
+    });
+
+    Employee.findOne = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        employeeId: "EMP-1",
+        fullName: "Riya Sharma",
+        email: "riya@shop.com",
+        department: EmployeeDepartment.SALES,
+        skills: ["POS"],
+      }),
+    })) as unknown as typeof Employee.findOne;
+
+    Employee.findOneAndUpdate = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        employeeId: "EMP-1",
+        fullName: "Riya Sharma",
+        email: "riya@shop.com",
+        department: EmployeeDepartment.FINANCE,
+        skills: ["POS", "Excel"],
+        emergencyContact: { name: "Contact" },
+      }),
+    })) as unknown as typeof Employee.findOneAndUpdate;
+
+    let capturedAudit: Record<string, unknown> | undefined;
+    AuditLog.create = (async (entry: Record<string, unknown>) => {
+      capturedAudit = entry;
+      return entry;
+    }) as unknown as typeof AuditLog.create;
+
+    const result = await updateEmployee(
+      employeeId,
+      {
+        department: EmployeeDepartment.FINANCE,
+        skills: ["POS", "pos", "Excel"],
+        emergencyContact: { name: "Contact", phone: "+91 9876543210" },
+      },
+      {
+        userId: actorId,
+        role: UserRole.SHOP_OWNER,
+        shopId,
+      }
+    );
+
+    assert.equal(result.updatedBy, actorId);
+    assert.equal("emergencyContact" in result.employee, false);
+    assert.equal(capturedAudit?.action, "EMPLOYEE_UPDATED");
+    assert.equal(
+      (capturedAudit?.metadata as { updatedBy?: string }).updatedBy,
+      actorId
+    );
   });
 });
