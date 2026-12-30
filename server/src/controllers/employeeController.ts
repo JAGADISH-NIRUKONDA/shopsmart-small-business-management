@@ -22,6 +22,7 @@ import {
   EmployeeServiceError,
   MAX_EMPLOYEE_PAGE_SIZE,
   createEmployee,
+  getEmployeeById,
   listEmployees,
   type EmployeeSortField,
   type SortOrder,
@@ -550,6 +551,59 @@ export async function listEmployeesController(
       request.user
     );
 
+    response.status(200).json(result);
+  } catch (error) {
+    handleEmployeeControllerError(error, response, next);
+  }
+}
+
+export async function getEmployeeDetailsController(
+  request: Request,
+  response: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!request.user) {
+      response.status(401).json({ error: "Authentication required" });
+      return;
+    }
+
+    const id = String(request.params.id ?? "").trim();
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      response.status(400).json({ error: "Invalid employee id" });
+      return;
+    }
+
+    const unsafeParam = findUnsafeQueryOperator(
+      request.query as Record<string, unknown>
+    );
+    if (unsafeParam) {
+      response.status(400).json({
+        error: "Validation failed",
+        details: [
+          {
+            path: unsafeParam,
+            message: "Unsafe or unsupported query operator",
+          },
+        ],
+      });
+      return;
+    }
+
+    const queryShopId =
+      typeof request.query.shopId === "string"
+        ? request.query.shopId.trim()
+        : undefined;
+
+    if (
+      queryShopId !== undefined &&
+      !mongoose.Types.ObjectId.isValid(queryShopId)
+    ) {
+      response.status(400).json({ error: "Valid shopId is required" });
+      return;
+    }
+
+    const result = await getEmployeeById(id, request.user, queryShopId);
     response.status(200).json(result);
   } catch (error) {
     handleEmployeeControllerError(error, response, next);
