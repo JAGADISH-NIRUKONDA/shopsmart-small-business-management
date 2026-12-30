@@ -15,6 +15,7 @@ import {
   EmploymentType,
   SalaryFrequency,
 } from "../models/Employee.js";
+import { RefreshToken } from "../models/RefreshToken.js";
 import { User, UserRole, type UserRoleType } from "../models/User.js";
 import employeesRouter from "./employees.js";
 
@@ -27,6 +28,7 @@ const originalFindOneAndUpdate = Employee.findOneAndUpdate;
 const originalCreate = Employee.create;
 const originalAuditLogCreate = AuditLog.create;
 const originalUserFindOneAndUpdate = User.findOneAndUpdate;
+const originalRefreshTokenUpdateMany = RefreshToken.updateMany;
 const originalJwtSecret = process.env.JWT_SECRET;
 
 function createApp() {
@@ -61,6 +63,7 @@ afterEach(() => {
   Employee.create = originalCreate;
   AuditLog.create = originalAuditLogCreate;
   User.findOneAndUpdate = originalUserFindOneAndUpdate;
+  RefreshToken.updateMany = originalRefreshTokenUpdateMany;
   if (originalJwtSecret === undefined) {
     delete process.env.JWT_SECRET;
   } else {
@@ -1312,21 +1315,77 @@ describe("PATCH /api/employees/:id", () => {
 });
 
 describe("PATCH /api/employees/:id/status", () => {
-  it("activates and deactivates an employee", async () => {
+  it("activates and deactivates an employee, syncs linked user, and records lifecycle history", async () => {
     process.env.JWT_SECRET = TEST_SECRET;
     const shopId = new mongoose.Types.ObjectId().toString();
     const employeeId = new mongoose.Types.ObjectId().toString();
+    const linkedUserId = new mongoose.Types.ObjectId().toString();
+    const actorId = new mongoose.Types.ObjectId().toString();
 
-    Employee.findOneAndUpdate = ((
-      _filter: Record<string, unknown>,
-      update: { $set: { isActive: boolean } }
-    ) => ({
+    let currentStatus: string = EmployeeStatus.ACTIVE;
+    let currentIsActive = true;
+    const storedHistory: Array<Record<string, unknown>> = [];
+    const userUpdates: Array<Record<string, unknown>> = [];
+    let revokedTokenCount = 0;
+
+    Employee.findOne = (() => ({
       lean: async () => ({
         _id: employeeId,
         shopId,
-        isActive: update.$set.isActive,
+        userId: linkedUserId,
+        employeeId: "EMP-300",
+        status: currentStatus,
+        isActive: currentIsActive,
+        joiningDate: new Date("2024-01-01T00:00:00.000Z"),
+        basicSalary: 50000,
+        statusHistory: [...storedHistory],
       }),
-    })) as unknown as typeof Employee.findOneAndUpdate;
+    })) as unknown as typeof Employee.findOne;
+
+    Employee.findOneAndUpdate = ((
+      _filter: Record<string, unknown>,
+      update: {
+        $set: Record<string, unknown>;
+        $push: { statusHistory: Record<string, unknown> };
+      }
+    ) => {
+      currentStatus = String(update.$set.status);
+      currentIsActive = Boolean(update.$set.isActive);
+      storedHistory.push(update.$push.statusHistory);
+      return {
+        lean: async () => ({
+          _id: employeeId,
+          shopId,
+          userId: linkedUserId,
+          employeeId: "EMP-300",
+          status: currentStatus,
+          isActive: currentIsActive,
+          basicSalary: 50000,
+          statusChangedAt: update.$set.statusChangedAt,
+          statusChangedBy: update.$set.statusChangedBy,
+          statusReason: update.$set.statusReason,
+          statusHistory: [...storedHistory],
+        }),
+      };
+    }) as unknown as typeof Employee.findOneAndUpdate;
+
+    User.findOneAndUpdate = ((
+      _filter: Record<string, unknown>,
+      update: { $set: Record<string, unknown> }
+    ) => {
+      userUpdates.push(update.$set);
+      return {
+        lean: async () => ({
+          _id: linkedUserId,
+          isActive: update.$set.isActive,
+        }),
+      };
+    }) as unknown as typeof User.findOneAndUpdate;
+
+    RefreshToken.updateMany = (async () => {
+      revokedTokenCount += 1;
+      return { modifiedCount: 1 };
+    }) as unknown as typeof RefreshToken.updateMany;
 
     const server = createApp().listen(0);
     await once(server, "listening");
@@ -1339,20 +1398,112 @@ describe("PATCH /api/employees/:id/status", () => {
           method: "PATCH",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${makeToken(shopId)}`,
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SHOP_OWNER, actorId)}`,
           },
-          body: JSON.stringify({ isActive: false }),
+          body: JSON.stringify({
+            isActive: false,
+            reason: "Extended leave of absence",
+          }),
         }
       );
       const deactBody = (await deactivate.json()) as {
         message: string;
-        employee: { isActive: boolean };
+        employee: { status: string; isActive: boolean };
+        statusChange: { previousStatus: string; newStatus: string; reason: string };
+        statusHistory: Array<{ newStatus: string }>;
+        lifecycleSummary: {
+          deactivationCount: number;
+          allowedNextStatuses: string[];
+        };
+        syncedUser: boolean;
       };
       assert.equal(deactivate.status, 200);
       assert.equal(deactBody.message, "Employee deactivated");
+      assert.equal(deactBody.employee.status, EmployeeStatus.INACTIVE);
       assert.equal(deactBody.employee.isActive, false);
+      assert.equal(deactBody.statusChange.previousStatus, EmployeeStatus.ACTIVE);
+      assert.equal(deactBody.statusChange.reason, "Extended leave of absence");
+      assert.equal(deactBody.lifecycleSummary.deactivationCount, 1);
+      assert.equal(deactBody.syncedUser, true);
+      assert.equal(revokedTokenCount, 1);
+      assert.deepEqual(userUpdates[0], { isActive: false });
+      assert.equal("basicSalary" in deactBody.employee, false);
 
-      const activate = await fetch(
+      const reactivate = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SHOP_OWNER, actorId)}`,
+          },
+          body: JSON.stringify({
+            status: EmployeeStatus.ACTIVE,
+            reason: "Returned from leave",
+          }),
+        }
+      );
+      const reactBody = (await reactivate.json()) as {
+        message: string;
+        employee: { status: string; isActive: boolean };
+        lifecycleSummary: { reactivationCount: number; totalTransitions: number };
+      };
+      assert.equal(reactivate.status, 200);
+      assert.equal(reactBody.message, "Employee reactivated");
+      assert.equal(reactBody.employee.status, EmployeeStatus.ACTIVE);
+      assert.equal(reactBody.employee.isActive, true);
+      assert.equal(reactBody.lifecycleSummary.reactivationCount, 1);
+      assert.equal(reactBody.lifecycleSummary.totalTransitions, 2);
+      assert.deepEqual(userUpdates[1], { isActive: true });
+    } finally {
+      server.close();
+    }
+  });
+
+  it("handles suspension, reactivation, and resignation while preserving financial records", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+    let currentStatus: string = EmployeeStatus.ACTIVE;
+
+    Employee.findOne = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        employeeId: "EMP-301",
+        status: currentStatus,
+        isActive: currentStatus === EmployeeStatus.ACTIVE,
+        basicSalary: 75000,
+        salary: 75000,
+        statusHistory: [],
+      }),
+    })) as unknown as typeof Employee.findOne;
+
+    Employee.findOneAndUpdate = ((
+      _filter: Record<string, unknown>,
+      update: { $set: Record<string, unknown> }
+    ) => {
+      currentStatus = String(update.$set.status);
+      return {
+        lean: async () => ({
+          _id: employeeId,
+          shopId,
+          employeeId: "EMP-301",
+          status: currentStatus,
+          isActive: Boolean(update.$set.isActive),
+          resignedAt: update.$set.resignedAt ?? null,
+          basicSalary: 75000,
+          salary: 75000,
+        }),
+      };
+    }) as unknown as typeof Employee.findOneAndUpdate;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const suspend = await fetch(
         `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
         {
           method: "PATCH",
@@ -1360,16 +1511,187 @@ describe("PATCH /api/employees/:id/status", () => {
             "Content-Type": "application/json",
             Authorization: `Bearer ${makeToken(shopId)}`,
           },
-          body: JSON.stringify({ isActive: true }),
+          body: JSON.stringify({
+            status: EmployeeStatus.SUSPENDED,
+            reason: "Policy compliance investigation",
+          }),
         }
       );
-      const actBody = (await activate.json()) as {
+      const suspendBody = (await suspend.json()) as {
         message: string;
-        employee: { isActive: boolean };
+        employee: { status: string; isActive: boolean };
       };
-      assert.equal(activate.status, 200);
-      assert.equal(actBody.message, "Employee activated");
-      assert.equal(actBody.employee.isActive, true);
+      assert.equal(suspend.status, 200);
+      assert.equal(suspendBody.message, "Employee suspended");
+      assert.equal(suspendBody.employee.status, EmployeeStatus.SUSPENDED);
+      assert.equal(suspendBody.employee.isActive, false);
+
+      const resign = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({
+            status: EmployeeStatus.RESIGNED,
+            reason: "Personal relocation",
+            effectiveDate: "2026-01-15",
+          }),
+        }
+      );
+      const resignBody = (await resign.json()) as {
+        message: string;
+        employee: { status: string; resignedAt: string | null };
+        lifecycleSummary: { isResigned: boolean; allowedNextStatuses: string[] };
+      };
+      assert.equal(resign.status, 200);
+      assert.equal(resignBody.message, "Employee marked as resigned");
+      assert.equal(resignBody.employee.status, EmployeeStatus.RESIGNED);
+      assert.ok(resignBody.employee.resignedAt);
+      assert.equal(resignBody.lifecycleSummary.isResigned, true);
+      assert.deepEqual(resignBody.lifecycleSummary.allowedNextStatuses, []);
+
+      // Transitioning out of RESIGNED must be rejected
+      const afterResign = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ status: EmployeeStatus.ACTIVE }),
+        }
+      );
+      assert.equal(afterResign.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects missing reason for deactivation/suspension, invalid/duplicate transitions, and unauthorized callers", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const otherShopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+    let mockStatus: string = EmployeeStatus.INACTIVE;
+
+    Employee.findOne = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        status: mockStatus,
+        isActive: false,
+      }),
+    })) as unknown as typeof Employee.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const missingReasonDeact = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ status: EmployeeStatus.INACTIVE }),
+        }
+      );
+      assert.equal(missingReasonDeact.status, 400);
+
+      const missingReasonSuspend = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({ status: EmployeeStatus.SUSPENDED, reason: "  " }),
+        }
+      );
+      assert.equal(missingReasonSuspend.status, 400);
+
+      const duplicateTransition = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({
+            status: EmployeeStatus.INACTIVE,
+            reason: "Duplicate check",
+          }),
+        }
+      );
+      assert.equal(duplicateTransition.status, 400);
+
+      const invalidTransition = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({
+            status: EmployeeStatus.SUSPENDED,
+            reason: "Cannot suspend inactive employee",
+          }),
+        }
+      );
+      assert.equal(invalidTransition.status, 400);
+
+      const forbiddenRole = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SALES_MANAGER)}`,
+          },
+          body: JSON.stringify({ status: EmployeeStatus.ACTIVE }),
+        }
+      );
+      assert.equal(forbiddenRole.status, 403);
+
+      const crossOrg = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status?shopId=${otherShopId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SHOP_OWNER)}`,
+          },
+          body: JSON.stringify({ status: EmployeeStatus.ACTIVE }),
+        }
+      );
+      assert.equal(crossOrg.status, 403);
+
+      mockStatus = EmployeeStatus.ACTIVE;
+      const conflictFlags = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}/status`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId)}`,
+          },
+          body: JSON.stringify({
+            status: EmployeeStatus.RESIGNED,
+            isActive: true,
+          }),
+        }
+      );
+      assert.equal(conflictFlags.status, 400);
     } finally {
       server.close();
     }

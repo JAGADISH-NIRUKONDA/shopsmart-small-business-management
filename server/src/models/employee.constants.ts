@@ -88,9 +88,34 @@ export const EMPLOYEE_VALIDATION = Object.freeze({
   MAX_NAME_LENGTH: 120,
   MAX_FIELD_LENGTH: 100,
   MAX_NOTES_LENGTH: 2000,
+  MIN_STATUS_REASON_LENGTH: 3,
+  MAX_STATUS_REASON_LENGTH: 500,
   MIN_QUALIFICATION_YEAR: 1900,
   MAX_QUALIFICATION_YEAR: 2100,
 });
+
+export const ALLOWED_EMPLOYEE_STATUS_TRANSITIONS: Readonly<
+  Record<EmployeeStatusType, readonly EmployeeStatusType[]>
+> = Object.freeze({
+  [EmployeeStatus.ACTIVE]: Object.freeze([
+    EmployeeStatus.INACTIVE,
+    EmployeeStatus.SUSPENDED,
+    EmployeeStatus.RESIGNED,
+  ]),
+  [EmployeeStatus.INACTIVE]: Object.freeze([
+    EmployeeStatus.ACTIVE,
+    EmployeeStatus.RESIGNED,
+  ]),
+  [EmployeeStatus.SUSPENDED]: Object.freeze([
+    EmployeeStatus.ACTIVE,
+    EmployeeStatus.INACTIVE,
+    EmployeeStatus.RESIGNED,
+  ]),
+  [EmployeeStatus.RESIGNED]: Object.freeze([]),
+});
+
+export const STATUS_REASON_REQUIRED_FOR: ReadonlySet<EmployeeStatusType> =
+  new Set([EmployeeStatus.INACTIVE, EmployeeStatus.SUSPENDED]);
 
 export const SENSITIVE_EMPLOYEE_FIELDS = Object.freeze([
   "basicSalary",
@@ -100,6 +125,9 @@ export const SENSITIVE_EMPLOYEE_FIELDS = Object.freeze([
   "address",
   "notes",
   "deletedBy",
+  "statusHistory",
+  "statusChangedBy",
+  "statusReason",
 ] as const);
 
 export type SensitiveEmployeeField =
