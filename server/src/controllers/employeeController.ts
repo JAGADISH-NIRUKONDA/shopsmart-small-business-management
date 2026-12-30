@@ -16,8 +16,15 @@ import {
   type SalaryFrequencyType,
 } from "../models/Employee.js";
 import {
+  ALLOWED_EMPLOYEE_SORT_FIELDS,
+  DEFAULT_EMPLOYEE_LIMIT,
+  DEFAULT_EMPLOYEE_PAGE,
   EmployeeServiceError,
+  MAX_EMPLOYEE_PAGE_SIZE,
   createEmployee,
+  listEmployees,
+  type EmployeeSortField,
+  type SortOrder,
 } from "../services/employeeService.js";
 
 const objectIdSchema = z
@@ -260,6 +267,295 @@ export const createEmployeeRequestSchema = z
     }
   });
 
+function handleEmployeeControllerError(
+  error: unknown,
+  response: Response,
+  next: NextFunction
+): void {
+  if (error instanceof EmployeeServiceError) {
+    response.status(error.statusCode).json({
+      error: error.message,
+      ...(error.details ? { details: error.details } : {}),
+    });
+    return;
+  }
+
+  if (error instanceof mongoose.Error.ValidationError) {
+    response.status(400).json({
+      error: "Validation failed",
+      details: Object.entries(error.errors).map(([path, err]) => ({
+        path,
+        message: err.message,
+      })),
+    });
+    return;
+  }
+
+  next(error);
+}
+
+function optionalQueryNumber(min: number, max?: number) {
+  return z
+    .union([z.string(), z.number()])
+    .transform((value) => (typeof value === "string" ? value.trim() : value))
+    .refine(
+      (value) => value !== "" && typeof value !== "boolean",
+      "Must be a valid number"
+    )
+    .transform((value) => Number(value))
+    .refine((value) => Number.isFinite(value), "Must be a valid finite number")
+    .refine((value) => value >= min, `Must be at least ${min}`)
+    .refine(
+      (value) => max === undefined || value <= max,
+      `Must be at most ${max}`
+    );
+}
+
+function optionalQueryInt(min: number, max?: number) {
+  return optionalQueryNumber(min, max).refine(
+    (value) => Number.isInteger(value),
+    "Must be a whole integer"
+  );
+}
+
+function optionalUppercaseEnum<T extends string>(
+  allowedValues: readonly T[],
+  errorMessage: string
+) {
+  return z
+    .string()
+    .trim()
+    .transform((value) => value.toUpperCase())
+    .refine(
+      (value): value is T => allowedValues.includes(value as T),
+      errorMessage
+    );
+}
+
+function parseQueryDate(raw: string, endOfDayIfDateOnly: boolean): Date | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const normalized =
+    endOfDayIfDateOnly && /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? `${trimmed}T23:59:59.999Z`
+      : trimmed;
+  const parsed = new Date(normalized);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function findUnsafeQueryOperator(
+  query: Record<string, unknown>
+): string | null {
+  for (const [key, value] of Object.entries(query)) {
+    if (key.startsWith("$") || key.includes(".")) {
+      return key;
+    }
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      return key;
+    }
+    if (Array.isArray(value)) {
+      return key;
+    }
+  }
+  return null;
+}
+
+export const listEmployeesQuerySchema = z
+  .object({
+    shopId: objectIdSchema.optional(),
+    q: z
+      .string()
+      .trim()
+      .max(100, "Search query cannot exceed 100 characters")
+      .optional(),
+    search: z
+      .string()
+      .trim()
+      .max(100, "Search query cannot exceed 100 characters")
+      .optional(),
+    role: optionalUppercaseEnum<EmployeeRoleType>(
+      EMPLOYEE_ROLES,
+      "Invalid employee role filter"
+    ).optional(),
+    department: z
+      .string()
+      .trim()
+      .min(1, "Department filter cannot be empty")
+      .max(
+        EMPLOYEE_VALIDATION.MAX_FIELD_LENGTH,
+        "Department cannot exceed 100 characters"
+      )
+      .optional(),
+    designation: z
+      .string()
+      .trim()
+      .min(1, "Designation filter cannot be empty")
+      .max(
+        EMPLOYEE_VALIDATION.MAX_FIELD_LENGTH,
+        "Designation cannot exceed 100 characters"
+      )
+      .optional(),
+    employmentType: optionalUppercaseEnum<EmploymentTypeValue>(
+      EMPLOYMENT_TYPES,
+      "Invalid employment type filter"
+    ).optional(),
+    status: optionalUppercaseEnum<EmployeeStatusType>(
+      EMPLOYEE_STATUSES,
+      "Invalid employee status filter"
+    ).optional(),
+    isActive: z
+      .enum(["true", "false"])
+      .transform((value) => value === "true")
+      .optional(),
+    minSalary: optionalQueryNumber(0).optional(),
+    maxSalary: optionalQueryNumber(0).optional(),
+    joinedFrom: z
+      .string()
+      .trim()
+      .refine(
+        (value) => parseQueryDate(value, false) !== null,
+        "Valid joinedFrom date is required"
+      )
+      .optional(),
+    joiningDateFrom: z
+      .string()
+      .trim()
+      .refine(
+        (value) => parseQueryDate(value, false) !== null,
+        "Valid joiningDateFrom date is required"
+      )
+      .optional(),
+    joinedTo: z
+      .string()
+      .trim()
+      .refine(
+        (value) => parseQueryDate(value, true) !== null,
+        "Valid joinedTo date is required"
+      )
+      .optional(),
+    joiningDateTo: z
+      .string()
+      .trim()
+      .refine(
+        (value) => parseQueryDate(value, true) !== null,
+        "Valid joiningDateTo date is required"
+      )
+      .optional(),
+    sortBy: z
+      .enum(
+        ALLOWED_EMPLOYEE_SORT_FIELDS as unknown as [
+          EmployeeSortField,
+          ...EmployeeSortField[],
+        ]
+      )
+      .optional(),
+    sortOrder: z
+      .enum(["asc", "desc"] as [SortOrder, ...SortOrder[]])
+      .optional(),
+    page: optionalQueryInt(1).optional(),
+    limit: optionalQueryInt(1, MAX_EMPLOYEE_PAGE_SIZE).optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      data.minSalary !== undefined &&
+      data.maxSalary !== undefined &&
+      data.minSalary > data.maxSalary
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["minSalary"],
+        message: "minSalary cannot be greater than maxSalary",
+      });
+    }
+
+    const rawFrom = data.joinedFrom ?? data.joiningDateFrom;
+    const rawTo = data.joinedTo ?? data.joiningDateTo;
+    if (rawFrom && rawTo) {
+      const fromDate = parseQueryDate(rawFrom, false);
+      const toDate = parseQueryDate(rawTo, true);
+      if (fromDate && toDate && fromDate > toDate) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["joinedFrom"],
+          message: "joinedFrom cannot be after joinedTo",
+        });
+      }
+    }
+  });
+
+export async function listEmployeesController(
+  request: Request,
+  response: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!request.user) {
+      response.status(401).json({ error: "Authentication required" });
+      return;
+    }
+
+    const unsafeParam = findUnsafeQueryOperator(
+      request.query as Record<string, unknown>
+    );
+    if (unsafeParam) {
+      response.status(400).json({
+        error: "Validation failed",
+        details: [
+          {
+            path: unsafeParam,
+            message: "Unsafe or unsupported query operator",
+          },
+        ],
+      });
+      return;
+    }
+
+    const parsed = listEmployeesQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      response.status(400).json({
+        error: "Validation failed",
+        details: parsed.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+        })),
+      });
+      return;
+    }
+
+    const data = parsed.data;
+    const rawFrom = data.joinedFrom ?? data.joiningDateFrom;
+    const rawTo = data.joinedTo ?? data.joiningDateTo;
+
+    const result = await listEmployees(
+      {
+        shopId: data.shopId,
+        q: data.q ?? data.search,
+        role: data.role,
+        department: data.department,
+        designation: data.designation,
+        employmentType: data.employmentType,
+        status: data.status,
+        isActive: data.isActive,
+        minSalary: data.minSalary,
+        maxSalary: data.maxSalary,
+        joinedFrom: rawFrom ? parseQueryDate(rawFrom, false) ?? undefined : undefined,
+        joinedTo: rawTo ? parseQueryDate(rawTo, true) ?? undefined : undefined,
+        sortBy: data.sortBy,
+        sortOrder: data.sortOrder,
+        page: data.page ?? DEFAULT_EMPLOYEE_PAGE,
+        limit: data.limit ?? DEFAULT_EMPLOYEE_LIMIT,
+      },
+      request.user
+    );
+
+    response.status(200).json(result);
+  } catch (error) {
+    handleEmployeeControllerError(error, response, next);
+  }
+}
+
 export async function createEmployeeController(
   request: Request,
   response: Response,
@@ -293,25 +589,6 @@ export async function createEmployeeController(
       employee: result.employee,
     });
   } catch (error) {
-    if (error instanceof EmployeeServiceError) {
-      response.status(error.statusCode).json({
-        error: error.message,
-        ...(error.details ? { details: error.details } : {}),
-      });
-      return;
-    }
-
-    if (error instanceof mongoose.Error.ValidationError) {
-      response.status(400).json({
-        error: "Validation failed",
-        details: Object.entries(error.errors).map(([path, err]) => ({
-          path,
-          message: err.message,
-        })),
-      });
-      return;
-    }
-
-    next(error);
+    handleEmployeeControllerError(error, response, next);
   }
 }
