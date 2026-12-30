@@ -6,8 +6,16 @@ import express from "express";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { errorHandler } from "../middleware/errorHandler.js";
-import { Employee, EmployeeRole } from "../models/Employee.js";
-import { User, UserRole } from "../models/User.js";
+import { AuditLog } from "../models/AuditLog.js";
+import {
+  Employee,
+  EmployeeDepartment,
+  EmployeeRole,
+  EmployeeStatus,
+  EmploymentType,
+  SalaryFrequency,
+} from "../models/Employee.js";
+import { User, UserRole, type UserRoleType } from "../models/User.js";
 import employeesRouter from "./employees.js";
 
 const TEST_SECRET = "test-jwt-secret";
@@ -16,6 +24,7 @@ const originalCountDocuments = Employee.countDocuments;
 const originalFindOne = Employee.findOne;
 const originalFindOneAndUpdate = Employee.findOneAndUpdate;
 const originalCreate = Employee.create;
+const originalAuditLogCreate = AuditLog.create;
 const originalUserFindOneAndUpdate = User.findOneAndUpdate;
 const originalJwtSecret = process.env.JWT_SECRET;
 
@@ -27,12 +36,16 @@ function createApp() {
   return app;
 }
 
-function makeToken(shopId: string) {
+function makeToken(
+  shopId?: string,
+  role: UserRoleType = UserRole.SHOP_OWNER,
+  userId = new mongoose.Types.ObjectId().toString()
+) {
   return jwt.sign(
     {
-      userId: new mongoose.Types.ObjectId().toString(),
-      role: UserRole.SHOP_OWNER,
-      shopId,
+      userId,
+      role,
+      ...(shopId ? { shopId } : {}),
     },
     TEST_SECRET
   );
@@ -44,6 +57,7 @@ afterEach(() => {
   Employee.findOne = originalFindOne;
   Employee.findOneAndUpdate = originalFindOneAndUpdate;
   Employee.create = originalCreate;
+  AuditLog.create = originalAuditLogCreate;
   User.findOneAndUpdate = originalUserFindOneAndUpdate;
   if (originalJwtSecret === undefined) {
     delete process.env.JWT_SECRET;
@@ -152,6 +166,241 @@ describe("POST /api/employees", () => {
         body: JSON.stringify({ name: "Riya", email: "invalid-email" }),
       });
       assert.equal(res.status, 400);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects unauthorized roles with 403", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      for (const role of [UserRole.CASHIER, UserRole.EMPLOYEE, UserRole.CUSTOMER]) {
+        const res = await fetch(`http://127.0.0.1:${port}/api/employees`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${makeToken(shopId, role)}`,
+          },
+          body: JSON.stringify({ fullName: "Riya", email: "riya@shop.com" }),
+        });
+        assert.equal(res.status, 403);
+      }
+    } finally {
+      server.close();
+    }
+  });
+
+  it("enforces organization isolation when non-SUPER_ADMIN overrides shopId", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const ownerShopId = new mongoose.Types.ObjectId().toString();
+    const otherShopId = new mongoose.Types.ObjectId().toString();
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/employees`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(ownerShopId, UserRole.SHOP_OWNER)}`,
+        },
+        body: JSON.stringify({
+          shopId: otherShopId,
+          fullName: "Riya Sharma",
+          email: "riya@shop.com",
+        }),
+      });
+      assert.equal(res.status, 403);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("creates full employee with reportingManager, default ACTIVE status, and audit log", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const targetShopId = new mongoose.Types.ObjectId().toString();
+    const actorUserId = new mongoose.Types.ObjectId().toString();
+    const managerId = new mongoose.Types.ObjectId().toString();
+    let capturedEmployee: Record<string, unknown> | undefined;
+    let capturedAudit: Record<string, unknown> | undefined;
+
+    Employee.findOne = ((filter: Record<string, unknown>) => ({
+      lean: async () => {
+        if (filter._id === managerId) {
+          return {
+            _id: managerId,
+            shopId: targetShopId,
+            status: EmployeeStatus.ACTIVE,
+            isActive: true,
+          };
+        }
+        return null;
+      },
+    })) as unknown as typeof Employee.findOne;
+
+    Employee.create = (async (data: Record<string, unknown>) => {
+      capturedEmployee = data;
+      return {
+        toJSON: () => ({
+          _id: "emp-new-1",
+          shopId: data.shopId,
+          employeeId: data.employeeId,
+          employeeCode: data.employeeCode,
+          fullName: data.fullName,
+          name: data.name,
+          email: data.email,
+          department: data.department,
+          designation: data.designation,
+          role: data.role,
+          employmentType: data.employmentType,
+          status: data.status,
+          isActive: data.isActive,
+        }),
+      };
+    }) as unknown as typeof Employee.create;
+
+    AuditLog.create = (async (entry: Record<string, unknown>) => {
+      capturedAudit = entry;
+      return entry;
+    }) as unknown as typeof AuditLog.create;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/employees`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(undefined, UserRole.SUPER_ADMIN, actorUserId)}`,
+        },
+        body: JSON.stringify({
+          shopId: targetShopId,
+          fullName: "  Aarav Patel  ",
+          email: "  Aarav@Shop.com ",
+          phone: "+91 9876543210",
+          department: EmployeeDepartment.SALES,
+          designation: "Lead Sales Executive",
+          role: EmployeeRole.SALES_MANAGER,
+          employmentType: EmploymentType.FULL_TIME,
+          basicSalary: 55000,
+          salaryFrequency: SalaryFrequency.MONTHLY,
+          joiningDate: "2025-02-01",
+          reportingManager: managerId,
+          skills: ["POS", "pos", "CRM"],
+        }),
+      });
+
+      const body = (await res.json()) as {
+        message: string;
+        employee: Record<string, unknown>;
+      };
+
+      assert.equal(res.status, 201);
+      assert.equal(body.message, "Employee created successfully");
+      assert.equal(capturedEmployee?.shopId, targetShopId);
+      assert.equal(capturedEmployee?.status, EmployeeStatus.ACTIVE);
+      assert.equal(capturedEmployee?.isActive, true);
+      assert.equal(capturedEmployee?.basicSalary, 55000);
+      assert.deepEqual(capturedEmployee?.skills, ["POS", "CRM"]);
+      assert.equal(capturedAudit?.action, "EMPLOYEE_CREATED");
+      assert.equal(capturedAudit?.resource, "Employee");
+      assert.equal(capturedAudit?.resourceId, "emp-new-1");
+      assert.equal(String(capturedAudit?.actor), actorUserId);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("handles MongoDB E11000 duplicate-key errors safely with 409", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+
+    Employee.findOne = (() => ({ lean: async () => null })) as unknown as typeof Employee.findOne;
+    Employee.create = (async () => {
+      throw { code: 11000, keyPattern: { email: 1 } };
+    }) as unknown as typeof Employee.create;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/employees`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({
+          fullName: "Race Condition",
+          email: "race@shop.com",
+        }),
+      });
+      const body = (await res.json()) as { error: string };
+      assert.equal(res.status, 409);
+      assert.match(body.error, /email/i);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects invalid salary, joiningDate, department, and reportingManager with 400", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const missingManagerId = new mongoose.Types.ObjectId().toString();
+
+    Employee.findOne = (() => ({ lean: async () => null })) as unknown as typeof Employee.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const badInput = await fetch(`http://127.0.0.1:${port}/api/employees`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({
+          fullName: "Invalid Inputs",
+          email: "valid@shop.com",
+          basicSalary: -500,
+          joiningDate: "not-a-date",
+          department: "A",
+        }),
+      });
+      const badBody = (await badInput.json()) as {
+        error: string;
+        details: Array<{ path: string }>;
+      };
+      assert.equal(badInput.status, 400);
+      assert.equal(badBody.error, "Validation failed");
+      assert.ok(badBody.details.some((d) => d.path === "basicSalary"));
+      assert.ok(badBody.details.some((d) => d.path === "joiningDate"));
+      assert.ok(badBody.details.some((d) => d.path === "department"));
+
+      const badManager = await fetch(`http://127.0.0.1:${port}/api/employees`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${makeToken(shopId)}`,
+        },
+        body: JSON.stringify({
+          fullName: "Valid Name",
+          email: "valid@shop.com",
+          reportingManager: missingManagerId,
+        }),
+      });
+      assert.equal(badManager.status, 400);
     } finally {
       server.close();
     }
