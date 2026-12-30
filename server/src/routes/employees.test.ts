@@ -707,8 +707,213 @@ describe("GET /api/employees/:id", () => {
       );
       const body = (await res.json()) as { employee: Record<string, unknown> };
       assert.equal(res.status, 200);
-      assert.deepEqual(capturedFilter, { _id: employeeId, shopId });
+      assert.deepEqual(capturedFilter, {
+        _id: employeeId,
+        shopId,
+        isDeleted: { $ne: true },
+      });
       assert.equal(body.employee._id, employeeId);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns enriched employee details, populated manager, duration, completeness, and salary summary for authorized roles", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+    const managerId = new mongoose.Types.ObjectId().toString();
+    const linkedUserId = new mongoose.Types.ObjectId().toString();
+    const populateCalls: Array<Record<string, unknown>> = [];
+
+    const twoYearsAgo = new Date(Date.now() - 400 * 24 * 60 * 60 * 1000);
+
+    Employee.findOne = (() => {
+      const chain = {
+        populate: (opts: Record<string, unknown>) => {
+          populateCalls.push(opts);
+          return chain;
+        },
+        lean: async () => ({
+          _id: employeeId,
+          shopId,
+          employeeId: "EMP-501",
+          fullName: "Kiran Rao",
+          name: "Kiran Rao",
+          email: "kiran@shop.com",
+          phone: "+91 9999988888",
+          department: EmployeeDepartment.FINANCE,
+          designation: "Finance Lead",
+          role: EmployeeRole.ACCOUNTANT,
+          employmentType: EmploymentType.FULL_TIME,
+          status: EmployeeStatus.ACTIVE,
+          isActive: true,
+          joiningDate: twoYearsAgo,
+          basicSalary: 60000,
+          salary: 60000,
+          salaryFrequency: SalaryFrequency.MONTHLY,
+          reportingManager: {
+            _id: managerId,
+            employeeId: "EMP-001",
+            fullName: "Anita Boss",
+            email: "anita@shop.com",
+            designation: "Director",
+            department: EmployeeDepartment.MANAGEMENT,
+            role: EmployeeRole.MANAGER,
+            status: EmployeeStatus.ACTIVE,
+            isActive: true,
+            basicSalary: 150000,
+            notes: "Manager private note",
+          },
+          userId: {
+            _id: linkedUserId,
+            isActive: true,
+            isEmailVerified: true,
+          },
+          emergencyContact: { name: "Ravi Rao", phone: "+91 9999977777" },
+          address: { street: "10 Park St", city: "Pune" },
+          skills: ["Accounting", "GST"],
+          qualifications: [{ title: "M.Com", year: 2018 }],
+          notes: "Sensitive HR note",
+          deletedBy: "admin-id",
+          __v: 0,
+        }),
+      };
+      return chain;
+    }) as unknown as typeof Employee.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const ownerRes = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          headers: {
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SHOP_OWNER)}`,
+          },
+        }
+      );
+      const ownerBody = (await ownerRes.json()) as {
+        employee: Record<string, unknown>;
+        departmentDetails: { department: string; designation: string };
+        employmentSummary: {
+          salary?: {
+            basicSalary: number;
+            salaryFrequency: string;
+            estimatedAnnualSalary: number;
+          };
+        };
+        reportingManager: Record<string, unknown>;
+        serviceDuration: { hasJoined: boolean; totalDays: number };
+        profileCompleteness: { percentage: number };
+        skillsAndQualifications: {
+          skillCount: number;
+          qualificationCount: number;
+        };
+        accountStatus: {
+          hasLinkedUserAccount: boolean;
+          isUserAccountActive: boolean;
+          isEmailVerified: boolean;
+        };
+      };
+
+      assert.equal(ownerRes.status, 200);
+      assert.equal(populateCalls.length, 2);
+      assert.equal(populateCalls[0].path, "reportingManager");
+      assert.equal(ownerBody.departmentDetails.department, EmployeeDepartment.FINANCE);
+      assert.equal(ownerBody.departmentDetails.designation, "Finance Lead");
+      assert.equal(ownerBody.employmentSummary.salary?.basicSalary, 60000);
+      assert.equal(ownerBody.employmentSummary.salary?.estimatedAnnualSalary, 720000);
+      assert.equal(ownerBody.reportingManager.fullName, "Anita Boss");
+      assert.equal("basicSalary" in ownerBody.reportingManager, false);
+      assert.equal("notes" in ownerBody.reportingManager, false);
+      assert.equal(ownerBody.serviceDuration.hasJoined, true);
+      assert.ok(ownerBody.serviceDuration.totalDays >= 399);
+      assert.equal(ownerBody.profileCompleteness.percentage, 100);
+      assert.equal(ownerBody.skillsAndQualifications.skillCount, 2);
+      assert.equal(ownerBody.skillsAndQualifications.qualificationCount, 1);
+      assert.equal(ownerBody.accountStatus.hasLinkedUserAccount, true);
+      assert.equal(ownerBody.accountStatus.isUserAccountActive, true);
+      assert.equal(ownerBody.accountStatus.isEmailVerified, true);
+      assert.equal("notes" in ownerBody.employee, false);
+      assert.equal("deletedBy" in ownerBody.employee, false);
+      assert.equal("basicSalary" in ownerBody.employee, false);
+
+      // Non-salary role (SALES_MANAGER) can view details without salary summary
+      const managerRes = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          headers: {
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SALES_MANAGER)}`,
+          },
+        }
+      );
+      const managerBody = (await managerRes.json()) as {
+        employmentSummary: { salary?: unknown };
+      };
+      assert.equal(managerRes.status, 200);
+      assert.equal("salary" in managerBody.employmentSummary, false);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("returns 404 for soft-deleted employees and 401/403 for unauthorized or cross-org access", async () => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const otherShopId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+
+    Employee.findOne = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        name: "Deleted Employee",
+        isDeleted: true,
+      }),
+    })) as unknown as typeof Employee.findOne;
+
+    const server = createApp().listen(0);
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const unauth = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`
+      );
+      assert.equal(unauth.status, 401);
+
+      const forbiddenRole = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          headers: {
+            Authorization: `Bearer ${makeToken(shopId, UserRole.CUSTOMER)}`,
+          },
+        }
+      );
+      assert.equal(forbiddenRole.status, 403);
+
+      const crossOrg = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}?shopId=${otherShopId}`,
+        {
+          headers: {
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SHOP_OWNER)}`,
+          },
+        }
+      );
+      assert.equal(crossOrg.status, 403);
+
+      const softDeleted = await fetch(
+        `http://127.0.0.1:${port}/api/employees/${employeeId}`,
+        {
+          headers: {
+            Authorization: `Bearer ${makeToken(shopId, UserRole.SHOP_OWNER)}`,
+          },
+        }
+      );
+      assert.equal(softDeleted.status, 404);
     } finally {
       server.close();
     }

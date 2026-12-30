@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import { z } from "zod";
 import {
   createEmployeeController,
+  getEmployeeDetailsController,
   listEmployeesController,
 } from "../controllers/employeeController.js";
 import { authenticateJwt, requireRole } from "../middleware/auth.js";
@@ -75,35 +76,15 @@ employeesRouter.get(
 
 employeesRouter.get(
   "/:id",
-  async (request: Request, response: Response, next: NextFunction) => {
-    try {
-      const id = String(request.params.id ?? "").trim();
-      if (!mongoose.Types.ObjectId.isValid(id)) {
-        response.status(400).json({ error: "Invalid employee id" });
-        return;
-      }
-
-      const queryShopId =
-        typeof request.query.shopId === "string"
-          ? request.query.shopId.trim()
-          : undefined;
-      const shopId = resolveShopId(request, queryShopId);
-      if (!shopId) {
-        response.status(400).json({ error: "Valid shopId is required" });
-        return;
-      }
-
-      const employee = await Employee.findOne({ _id: id, shopId }).lean();
-      if (!employee) {
-        response.status(404).json({ error: "Employee not found" });
-        return;
-      }
-
-      response.status(200).json({ employee });
-    } catch (error) {
-      next(error);
-    }
-  }
+  requireRole(
+    UserRole.SUPER_ADMIN,
+    UserRole.SHOP_OWNER,
+    UserRole.ACCOUNTANT,
+    UserRole.INVENTORY_MANAGER,
+    UserRole.SALES_MANAGER,
+    UserRole.PURCHASE_MANAGER
+  ),
+  getEmployeeDetailsController
 );
 
 employeesRouter.post(

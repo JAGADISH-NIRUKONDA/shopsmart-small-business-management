@@ -14,10 +14,13 @@ import {
   EmployeeServiceError,
   buildEmployeeListQuery,
   buildEmployeeSort,
+  calculateProfileCompleteness,
+  calculateServiceDuration,
   createEmployee,
   generateUniqueEmployeeId,
   getDuplicateKeyMessage,
   listEmployees,
+  serializeEmployeeDetails,
 } from "./employeeService.js";
 
 const originalFind = Employee.find;
@@ -259,5 +262,62 @@ describe("employeeService", () => {
     assert.deepEqual(result.stats.departmentCounts, [
       { department: "UNASSIGNED", count: 1 },
     ]);
+  });
+
+  it("calculates service duration and profile completeness accurately", () => {
+    const duration = calculateServiceDuration(
+      new Date("2024-03-10T00:00:00.000Z"),
+      new Date("2026-06-15T00:00:00.000Z")
+    );
+    assert.equal(duration.years, 2);
+    assert.equal(duration.months, 3);
+    assert.equal(duration.days, 5);
+    assert.equal(duration.hasJoined, true);
+    assert.equal(duration.formatted, "2 years, 3 months, 5 days");
+
+    const futureDuration = calculateServiceDuration(
+      new Date("2027-01-01T00:00:00.000Z"),
+      new Date("2026-06-15T00:00:00.000Z")
+    );
+    assert.equal(futureDuration.hasJoined, false);
+    assert.equal(futureDuration.formatted, "Not started yet");
+
+    const partialProfile = calculateProfileCompleteness({
+      fullName: "Riya",
+      email: "riya@shop.com",
+      joiningDate: new Date("2025-01-01"),
+    });
+    assert.equal(partialProfile.percentage, 25);
+    assert.ok(partialProfile.missingFields.includes("department"));
+    assert.ok(partialProfile.missingFields.includes("qualifications"));
+  });
+
+  it("serializes employee details safely with and without salary permission", () => {
+    const raw = {
+      _id: "emp-1",
+      employeeId: "EMP-1",
+      fullName: "Riya Sharma",
+      email: "riya@shop.com",
+      department: EmployeeDepartment.SALES,
+      designation: "Sales Rep",
+      basicSalary: 30000,
+      salaryFrequency: "MONTHLY",
+      notes: "Private note",
+      deletedBy: "admin-1",
+    };
+
+    const withSalary = serializeEmployeeDetails(raw, { includeSalary: true });
+    assert.equal(withSalary.employmentSummary.salary?.basicSalary, 30000);
+    assert.equal(
+      withSalary.employmentSummary.salary?.estimatedAnnualSalary,
+      360000
+    );
+    assert.equal("notes" in withSalary.employee, false);
+
+    const withoutSalary = serializeEmployeeDetails(raw, {
+      includeSalary: false,
+    });
+    assert.equal("salary" in withoutSalary.employmentSummary, false);
+    assert.equal("basicSalary" in withoutSalary.employee, false);
   });
 });
