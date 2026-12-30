@@ -6,6 +6,7 @@ import {
   getEmployeeDetailsController,
   listEmployeesController,
   updateEmployeeController,
+  updateEmployeeStatusController,
 } from "../controllers/employeeController.js";
 import { authenticateJwt, requireRole } from "../middleware/auth.js";
 import {
@@ -14,10 +15,6 @@ import {
   type EmployeeRoleType,
 } from "../models/Employee.js";
 import { User, UserRole } from "../models/User.js";
-
-const updateEmployeeStatusSchema = z.object({
-  isActive: z.boolean(),
-});
 
 const assignEmployeeRoleSchema = z.object({
   role: z.enum(
@@ -81,57 +78,8 @@ employeesRouter.patch(
 
 employeesRouter.patch(
   "/:id/status",
-  async (request: Request, response: Response, next: NextFunction) => {
-    try {
-      const id = String(request.params.id ?? "").trim();
-      if (!mongoose.Types.ObjectId.isValid(id)) {
-        response.status(400).json({ error: "Invalid employee id" });
-        return;
-      }
-
-      const parsed = updateEmployeeStatusSchema.safeParse(request.body);
-      if (!parsed.success) {
-        response.status(400).json({
-          error: "Validation failed",
-          details: parsed.error.issues.map((issue) => ({
-            path: issue.path.join("."),
-            message: issue.message,
-          })),
-        });
-        return;
-      }
-
-      const queryShopId =
-        typeof request.query.shopId === "string"
-          ? request.query.shopId.trim()
-          : undefined;
-      const shopId = resolveShopId(request, queryShopId);
-      if (!shopId) {
-        response.status(400).json({ error: "Valid shopId is required" });
-        return;
-      }
-
-      const employee = await Employee.findOneAndUpdate(
-        { _id: id, shopId },
-        { $set: { isActive: parsed.data.isActive } },
-        { new: true }
-      ).lean();
-
-      if (!employee) {
-        response.status(404).json({ error: "Employee not found" });
-        return;
-      }
-
-      response.status(200).json({
-        message: parsed.data.isActive
-          ? "Employee activated"
-          : "Employee deactivated",
-        employee,
-      });
-    } catch (error) {
-      next(error);
-    }
-  }
+  requireRole(UserRole.SUPER_ADMIN, UserRole.SHOP_OWNER),
+  updateEmployeeStatusController
 );
 
 employeesRouter.patch(

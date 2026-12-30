@@ -6,6 +6,7 @@ import mongoose, {
   type Types,
 } from "mongoose";
 import {
+  ALLOWED_EMPLOYEE_STATUS_TRANSITIONS,
   EMPLOYEE_DEPARTMENTS,
   EMPLOYEE_ROLES,
   EMPLOYEE_STATUSES,
@@ -16,6 +17,7 @@ import {
   EmployeeStatus,
   SALARY_FREQUENCIES,
   SENSITIVE_EMPLOYEE_FIELDS,
+  STATUS_REASON_REQUIRED_FOR,
   SalaryFrequency,
   EmploymentType,
   type EmployeeDepartmentType,
@@ -27,6 +29,7 @@ import {
 } from "./employee.constants.js";
 
 export {
+  ALLOWED_EMPLOYEE_STATUS_TRANSITIONS,
   EMPLOYEE_DEPARTMENTS,
   EMPLOYEE_ROLES,
   EMPLOYEE_STATUSES,
@@ -37,6 +40,7 @@ export {
   EmployeeStatus,
   SALARY_FREQUENCIES,
   SENSITIVE_EMPLOYEE_FIELDS,
+  STATUS_REASON_REQUIRED_FOR,
   SalaryFrequency,
   EmploymentType,
   type EmployeeDepartmentType,
@@ -70,6 +74,15 @@ export interface IEmployeeQualification {
   credentialId?: string;
 }
 
+export interface IEmployeeStatusHistoryEntry {
+  previousStatus?: EmployeeStatusType | null;
+  newStatus: EmployeeStatusType;
+  reason?: string;
+  changedBy?: Types.ObjectId | null;
+  changedAt: Date;
+  effectiveDate?: Date | null;
+}
+
 export interface EmployeeSerializationOptions {
   includeSensitive?: boolean;
   mutate?: boolean;
@@ -100,6 +113,11 @@ export interface IEmployee extends Document {
   skills: string[];
   qualifications: IEmployeeQualification[];
   notes?: string;
+  statusHistory: IEmployeeStatusHistoryEntry[];
+  statusChangedAt?: Date | null;
+  statusChangedBy?: Types.ObjectId | null;
+  statusReason?: string;
+  resignedAt?: Date | null;
   isDeleted: boolean;
   deletedAt?: Date | null;
   deletedBy?: Types.ObjectId | null;
@@ -398,6 +416,51 @@ const qualificationSchema = new Schema<IEmployeeQualification>(
   { _id: false }
 );
 
+const statusHistoryEntrySchema = new Schema<IEmployeeStatusHistoryEntry>(
+  {
+    previousStatus: {
+      type: String,
+      enum: {
+        values: EMPLOYEE_STATUSES,
+        message: "Invalid previous employee status",
+      },
+      default: null,
+    },
+    newStatus: {
+      type: String,
+      required: [true, "New employee status is required"],
+      enum: {
+        values: EMPLOYEE_STATUSES,
+        message: "Invalid employee status",
+      },
+    },
+    reason: {
+      type: String,
+      trim: true,
+      maxlength: [
+        EMPLOYEE_VALIDATION.MAX_STATUS_REASON_LENGTH,
+        "Status reason cannot exceed 500 characters",
+      ],
+      default: "",
+    },
+    changedBy: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    changedAt: {
+      type: Date,
+      required: true,
+      default: Date.now,
+    },
+    effectiveDate: {
+      type: Date,
+      default: null,
+    },
+  },
+  { _id: false }
+);
+
 const salaryFieldDefinition = {
   type: Number,
   min: [0, "Salary cannot be negative"],
@@ -599,6 +662,32 @@ const employeeSchema = new Schema<IEmployee>(
         "Notes cannot exceed 2000 characters",
       ],
       default: "",
+    },
+    statusHistory: {
+      type: [statusHistoryEntrySchema],
+      default: [],
+    },
+    statusChangedAt: {
+      type: Date,
+      default: null,
+    },
+    statusChangedBy: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    statusReason: {
+      type: String,
+      trim: true,
+      maxlength: [
+        EMPLOYEE_VALIDATION.MAX_STATUS_REASON_LENGTH,
+        "Status reason cannot exceed 500 characters",
+      ],
+      default: "",
+    },
+    resignedAt: {
+      type: Date,
+      default: null,
     },
     isDeleted: {
       type: Boolean,

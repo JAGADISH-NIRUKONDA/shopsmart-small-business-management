@@ -21,10 +21,12 @@ import {
   DEFAULT_EMPLOYEE_PAGE,
   EmployeeServiceError,
   MAX_EMPLOYEE_PAGE_SIZE,
+  assertActiveEmployeeAccess,
   createEmployee,
   getEmployeeById,
   listEmployees,
   updateEmployee,
+  updateEmployeeStatus,
   type EmployeeSortField,
   type SortOrder,
 } from "../services/employeeService.js";
@@ -813,6 +815,120 @@ export async function updateEmployeeController(
       updatedAt: result.updatedAt,
       updatedBy: result.updatedBy,
     });
+  } catch (error) {
+    handleEmployeeControllerError(error, response, next);
+  }
+}
+
+export const updateEmployeeStatusRequestSchema = z
+  .object({
+    status: optionalUppercaseEnum<EmployeeStatusType>(
+      EMPLOYEE_STATUSES,
+      "Invalid employee status"
+    ).optional(),
+    isActive: z.boolean().optional(),
+    reason: z
+      .string()
+      .trim()
+      .max(
+        EMPLOYEE_VALIDATION.MAX_STATUS_REASON_LENGTH,
+        "Status reason cannot exceed 500 characters"
+      )
+      .optional(),
+    effectiveDate: z
+      .union([z.string().trim().min(1), z.date()])
+      .refine((value) => {
+        const parsed = value instanceof Date ? value : new Date(value);
+        return !Number.isNaN(parsed.getTime());
+      }, "Valid effectiveDate is required")
+      .optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.status === undefined && data.isActive === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["status"],
+        message: "Target employment status or isActive flag is required",
+      });
+      return;
+    }
+
+    const targetStatus: EmployeeStatusType =
+      data.status ?? (data.isActive ? "ACTIVE" : "INACTIVE");
+
+    if (
+      data.status !== undefined &&
+      data.isActive !== undefined &&
+      data.isActive !== (data.status === "ACTIVE")
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["isActive"],
+        message: "isActive conflicts with the specified employment status",
+      });
+    }
+
+    if (targetStatus === "INACTIVE" || targetStatus === "SUSPENDED") {
+      const trimmedReason = data.reason?.trim() ?? "";
+      if (trimmedReason.length < EMPLOYEE_VALIDATION.MIN_STATUS_REASON_LENGTH) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["reason"],
+          message: `Reason of at least ${EMPLOYEE_VALIDATION.MIN_STATUS_REASON_LENGTH} characters is required when setting status to ${targetStatus}`,
+        });
+      }
+    }
+  });
+
+export async function requireActiveEmployee(
+  request: Request,
+  response: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    await assertActiveEmployeeAccess(request.user);
+    next();
+  } catch (error) {
+    handleEmployeeControllerError(error, response, next);
+  }
+}
+
+export async function updateEmployeeStatusController(
+  request: Request,
+  response: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const context = validateIdAndShopQuery(request, response);
+    if (!context || !request.user) {
+      return;
+    }
+
+    const parsed = updateEmployeeStatusRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({
+        error: "Validation failed",
+        details: parsed.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+        })),
+      });
+      return;
+    }
+
+    const result = await updateEmployeeStatus(
+      context.id,
+      parsed.data,
+      request.user,
+      context.queryShopId,
+      {
+        ipAddress: request.ip,
+        userAgent: request.get("user-agent"),
+      }
+    );
+
+    response.status(200).json(result);
   } catch (error) {
     handleEmployeeControllerError(error, response, next);
   }

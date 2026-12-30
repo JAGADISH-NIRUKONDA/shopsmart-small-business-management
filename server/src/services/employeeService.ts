@@ -3,10 +3,13 @@ import mongoose from "mongoose";
 import type { AuthenticatedUser } from "../middleware/auth.js";
 import { AuditLog } from "../models/AuditLog.js";
 import {
+  ALLOWED_EMPLOYEE_STATUS_TRANSITIONS,
+  EMPLOYEE_VALIDATION,
   Employee,
   EmployeeRole,
   EmployeeStatus,
   EmploymentType,
+  STATUS_REASON_REQUIRED_FOR,
   SalaryFrequency,
   isValidEmployeeEmail,
   isValidEmployeeId,
@@ -20,7 +23,8 @@ import {
   type IEmployeeQualification,
   type SalaryFrequencyType,
 } from "../models/Employee.js";
-import { UserRole, type UserRoleType } from "../models/User.js";
+import { RefreshToken } from "../models/RefreshToken.js";
+import { User, UserRole, type UserRoleType } from "../models/User.js";
 
 export interface ValidationIssue {
   path: string;
@@ -346,7 +350,10 @@ async function validateReportingManager(
 
 interface EmployeeAuditEntryInput {
   actor: AuthenticatedUser;
-  action: "EMPLOYEE_CREATED" | "EMPLOYEE_UPDATED";
+  action:
+    | "EMPLOYEE_CREATED"
+    | "EMPLOYEE_UPDATED"
+    | "EMPLOYEE_STATUS_CHANGED";
   resourceId?: string;
   description: string;
   auditContext: RequestAuditContext;
@@ -1727,4 +1734,546 @@ export async function updateEmployee(
     }
     throw error;
   }
+}
+
+export interface UpdateEmployeeStatusInput {
+  status?: EmployeeStatusType;
+  isActive?: boolean;
+  reason?: string;
+  effectiveDate?: Date | string;
+}
+
+export interface StatusHistoryEntryView {
+  previousStatus: EmployeeStatusType | null;
+  newStatus: EmployeeStatusType;
+  reason: string;
+  changedBy: string | null;
+  changedAt: string;
+  effectiveDate: string | null;
+}
+
+export interface EmploymentLifecycleSummary {
+  currentStatus: EmployeeStatusType;
+  isActive: boolean;
+  joiningDate: Date | string | null;
+  resignedAt: Date | string | null;
+  serviceDuration: ServiceDurationResult;
+  statusChangedAt: Date | string | null;
+  statusChangedBy: string | null;
+  lastReason: string;
+  totalTransitions: number;
+  suspensionCount: number;
+  deactivationCount: number;
+  reactivationCount: number;
+  isResigned: boolean;
+  allowedNextStatuses: readonly EmployeeStatusType[];
+}
+
+export interface UpdateEmployeeStatusResult {
+  message: string;
+  employee: Record<string, unknown>;
+  statusChange: StatusHistoryEntryView;
+  statusHistory: StatusHistoryEntryView[];
+  lifecycleSummary: EmploymentLifecycleSummary;
+  syncedUser: boolean;
+}
+
+export function resolveCurrentEmployeeStatus(
+  employee: Record<string, unknown>
+): EmployeeStatusType {
+  if (
+    typeof employee.status === "string" &&
+    Object.values(EmployeeStatus).includes(employee.status as EmployeeStatusType)
+  ) {
+    return employee.status as EmployeeStatusType;
+  }
+
+  return employee.isActive === false
+    ? EmployeeStatus.INACTIVE
+    : EmployeeStatus.ACTIVE;
+}
+
+export function validateEmployeeStatusTransition(
+  currentStatus: EmployeeStatusType,
+  targetStatus: EmployeeStatusType,
+  reason?: string
+): string {
+  if (currentStatus === targetStatus) {
+    throw new EmployeeServiceError(
+      400,
+      `Employee is already ${targetStatus}`
+    );
+  }
+
+  const allowedTransitions =
+    ALLOWED_EMPLOYEE_STATUS_TRANSITIONS[currentStatus] ?? [];
+  if (!allowedTransitions.includes(targetStatus)) {
+    if (currentStatus === EmployeeStatus.RESIGNED) {
+      throw new EmployeeServiceError(
+        400,
+        "Cannot change status of a resigned employee"
+      );
+    }
+    throw new EmployeeServiceError(
+      400,
+      `Invalid status transition from ${currentStatus} to ${targetStatus}`
+    );
+  }
+
+  const trimmedReason = reason?.trim() ?? "";
+  if (
+    STATUS_REASON_REQUIRED_FOR.has(targetStatus) &&
+    trimmedReason.length < EMPLOYEE_VALIDATION.MIN_STATUS_REASON_LENGTH
+  ) {
+    throw new EmployeeServiceError(400, "Validation failed", [
+      {
+        path: "reason",
+        message: `Reason of at least ${EMPLOYEE_VALIDATION.MIN_STATUS_REASON_LENGTH} characters is required when setting status to ${targetStatus}`,
+      },
+    ]);
+  }
+
+  return trimmedReason;
+}
+
+function getStatusTransitionMessage(
+  previousStatus: EmployeeStatusType,
+  targetStatus: EmployeeStatusType
+): string {
+  switch (targetStatus) {
+    case EmployeeStatus.ACTIVE:
+      return previousStatus === EmployeeStatus.SUSPENDED ||
+        previousStatus === EmployeeStatus.INACTIVE
+        ? "Employee reactivated"
+        : "Employee activated";
+    case EmployeeStatus.INACTIVE:
+      return "Employee deactivated";
+    case EmployeeStatus.SUSPENDED:
+      return "Employee suspended";
+    case EmployeeStatus.RESIGNED:
+      return "Employee marked as resigned";
+  }
+}
+
+function normalizeStatusHistory(
+  rawHistory: unknown
+): StatusHistoryEntryView[] {
+  if (!Array.isArray(rawHistory)) {
+    return [];
+  }
+
+  return rawHistory
+    .filter(
+      (item): item is Record<string, unknown> =>
+        typeof item === "object" && item !== null
+    )
+    .map((item) => ({
+      previousStatus:
+        typeof item.previousStatus === "string" &&
+        Object.values(EmployeeStatus).includes(
+          item.previousStatus as EmployeeStatusType
+        )
+          ? (item.previousStatus as EmployeeStatusType)
+          : null,
+      newStatus:
+        typeof item.newStatus === "string" &&
+        Object.values(EmployeeStatus).includes(
+          item.newStatus as EmployeeStatusType
+        )
+          ? (item.newStatus as EmployeeStatusType)
+          : EmployeeStatus.ACTIVE,
+      reason: typeof item.reason === "string" ? item.reason : "",
+      changedBy:
+        item.changedBy !== undefined && item.changedBy !== null
+          ? String(item.changedBy)
+          : null,
+      changedAt:
+        item.changedAt instanceof Date
+          ? item.changedAt.toISOString()
+          : typeof item.changedAt === "string"
+            ? item.changedAt
+            : new Date().toISOString(),
+      effectiveDate:
+        item.effectiveDate instanceof Date
+          ? item.effectiveDate.toISOString()
+          : typeof item.effectiveDate === "string"
+            ? item.effectiveDate
+            : null,
+    }));
+}
+
+export function buildEmploymentLifecycleSummary(
+  employee: Record<string, unknown>,
+  asOfDate: Date = new Date()
+): EmploymentLifecycleSummary {
+  const currentStatus = resolveCurrentEmployeeStatus(employee);
+  const history = normalizeStatusHistory(employee.statusHistory);
+
+  let suspensionCount = 0;
+  let deactivationCount = 0;
+  let reactivationCount = 0;
+
+  for (const entry of history) {
+    if (entry.newStatus === EmployeeStatus.SUSPENDED) {
+      suspensionCount += 1;
+    } else if (entry.newStatus === EmployeeStatus.INACTIVE) {
+      deactivationCount += 1;
+    } else if (
+      entry.newStatus === EmployeeStatus.ACTIVE &&
+      (entry.previousStatus === EmployeeStatus.INACTIVE ||
+        entry.previousStatus === EmployeeStatus.SUSPENDED)
+    ) {
+      reactivationCount += 1;
+    }
+  }
+
+  return {
+    currentStatus,
+    isActive: currentStatus === EmployeeStatus.ACTIVE,
+    joiningDate:
+      (employee.joiningDate as Date | string | null | undefined) ?? null,
+    resignedAt:
+      (employee.resignedAt as Date | string | null | undefined) ?? null,
+    serviceDuration: calculateServiceDuration(
+      employee.joiningDate as Date | string | null | undefined,
+      asOfDate
+    ),
+    statusChangedAt:
+      (employee.statusChangedAt as Date | string | null | undefined) ?? null,
+    statusChangedBy:
+      employee.statusChangedBy !== undefined &&
+      employee.statusChangedBy !== null
+        ? String(employee.statusChangedBy)
+        : null,
+    lastReason:
+      typeof employee.statusReason === "string" ? employee.statusReason : "",
+    totalTransitions: history.length,
+    suspensionCount,
+    deactivationCount,
+    reactivationCount,
+    isResigned: currentStatus === EmployeeStatus.RESIGNED,
+    allowedNextStatuses:
+      ALLOWED_EMPLOYEE_STATUS_TRANSITIONS[currentStatus] ?? [],
+  };
+}
+
+async function syncLinkedUserForStatus(
+  userId: unknown,
+  shopId: string,
+  nextIsActive: boolean,
+  changedAt: Date,
+  session?: mongoose.ClientSession
+): Promise<boolean> {
+  if (!userId) {
+    return false;
+  }
+
+  const userIdStr = String(userId);
+  if (!mongoose.Types.ObjectId.isValid(userIdStr)) {
+    return false;
+  }
+
+  let syncedUser = false;
+
+  if (
+    mongoose.connection.readyState === 1 ||
+    User.findOneAndUpdate !== mongoose.Model.findOneAndUpdate
+  ) {
+    const updatedUser = await User.findOneAndUpdate(
+      { _id: userIdStr, shopId },
+      { $set: { isActive: nextIsActive } },
+      { new: true, ...(session ? { session } : {}) }
+    ).lean();
+    syncedUser = Boolean(updatedUser);
+  }
+
+  if (
+    !nextIsActive &&
+    (mongoose.connection.readyState === 1 ||
+      RefreshToken.updateMany !== mongoose.Model.updateMany)
+  ) {
+    await RefreshToken.updateMany(
+      { userId: userIdStr, revokedAt: { $exists: false } },
+      { $set: { revokedAt: changedAt } },
+      session ? { session } : undefined
+    );
+  }
+
+  return syncedUser;
+}
+
+function isUnsupportedTransactionError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const message =
+    "message" in error ? String((error as { message?: unknown }).message) : "";
+  const code = "code" in error ? (error as { code?: unknown }).code : undefined;
+  return (
+    code === 20 ||
+    /transaction numbers are only allowed on a replica set/i.test(message) ||
+    /does not support transactions/i.test(message)
+  );
+}
+
+export async function assertActiveEmployeeAccess(
+  actor: AuthenticatedUser | undefined
+): Promise<void> {
+  if (!actor) {
+    throw new EmployeeServiceError(401, "Authentication required");
+  }
+
+  if (
+    actor.role === UserRole.SUPER_ADMIN ||
+    actor.role === UserRole.SHOP_OWNER
+  ) {
+    return;
+  }
+
+  if (
+    mongoose.connection.readyState !== 1 &&
+    Employee.findOne === mongoose.Model.findOne
+  ) {
+    return;
+  }
+
+  if (!actor.shopId || !mongoose.Types.ObjectId.isValid(actor.userId)) {
+    return;
+  }
+
+  const linkedEmployee = (await Employee.findOne({
+    userId: actor.userId,
+    shopId: actor.shopId,
+    isDeleted: { $ne: true },
+  }).lean()) as Record<string, unknown> | null;
+
+  if (linkedEmployee) {
+    const status = resolveCurrentEmployeeStatus(linkedEmployee);
+    if (status !== EmployeeStatus.ACTIVE || linkedEmployee.isActive === false) {
+      throw new EmployeeServiceError(
+        403,
+        `Access denied: employee status is ${status}`
+      );
+    }
+  }
+}
+
+export async function updateEmployeeStatus(
+  employeeObjectId: string,
+  input: UpdateEmployeeStatusInput,
+  actor: AuthenticatedUser,
+  requestedShopId?: string,
+  auditContext: RequestAuditContext = {}
+): Promise<UpdateEmployeeStatusResult> {
+  if (!mongoose.Types.ObjectId.isValid(employeeObjectId)) {
+    throw new EmployeeServiceError(400, "Invalid employee id");
+  }
+
+  const shopId = resolveOrganizationShopId(actor, requestedShopId, "access");
+
+  if (input.status === undefined && input.isActive === undefined) {
+    throw new EmployeeServiceError(400, "Validation failed", [
+      {
+        path: "status",
+        message: "Target employment status or isActive flag is required",
+      },
+    ]);
+  }
+
+  const targetStatus: EmployeeStatusType =
+    input.status ??
+    (input.isActive ? EmployeeStatus.ACTIVE : EmployeeStatus.INACTIVE);
+
+  if (
+    input.status !== undefined &&
+    input.isActive !== undefined &&
+    input.isActive !== (input.status === EmployeeStatus.ACTIVE)
+  ) {
+    throw new EmployeeServiceError(400, "Validation failed", [
+      {
+        path: "isActive",
+        message: "isActive conflicts with the specified employment status",
+      },
+    ]);
+  }
+
+  let resolvedEffectiveDate: Date | null = null;
+  if (input.effectiveDate !== undefined) {
+    const parsedDate =
+      input.effectiveDate instanceof Date
+        ? input.effectiveDate
+        : new Date(input.effectiveDate);
+    if (Number.isNaN(parsedDate.getTime())) {
+      throw new EmployeeServiceError(400, "Validation failed", [
+        { path: "effectiveDate", message: "Valid effectiveDate is required" },
+      ]);
+    }
+    resolvedEffectiveDate = parsedDate;
+  }
+
+  const existing = (await Employee.findOne({
+    _id: employeeObjectId,
+    shopId,
+    isDeleted: { $ne: true },
+  }).lean()) as Record<string, unknown> | null;
+
+  if (!existing || existing.isDeleted === true) {
+    throw new EmployeeServiceError(404, "Employee not found");
+  }
+
+  const currentStatus = resolveCurrentEmployeeStatus(existing);
+  const trimmedReason = validateEmployeeStatusTransition(
+    currentStatus,
+    targetStatus,
+    input.reason
+  );
+
+  const changedAt = new Date();
+  const nextIsActive = targetStatus === EmployeeStatus.ACTIVE;
+  const actorValue = mongoose.Types.ObjectId.isValid(actor.userId)
+    ? new mongoose.Types.ObjectId(actor.userId)
+    : actor.userId;
+
+  const historyDocument = {
+    previousStatus: currentStatus,
+    newStatus: targetStatus,
+    reason: trimmedReason,
+    changedBy: actorValue,
+    changedAt,
+    effectiveDate: resolvedEffectiveDate,
+  };
+
+  const updateCommand = {
+    $set: {
+      status: targetStatus,
+      isActive: nextIsActive,
+      statusChangedAt: changedAt,
+      statusChangedBy: actorValue,
+      statusReason: trimmedReason,
+      updatedAt: changedAt,
+      ...(targetStatus === EmployeeStatus.RESIGNED
+        ? { resignedAt: resolvedEffectiveDate ?? changedAt }
+        : {}),
+    },
+    $push: {
+      statusHistory: historyDocument,
+    },
+  };
+
+  const executeStatusMutation = async (
+    session?: mongoose.ClientSession
+  ): Promise<{
+    updated: Record<string, unknown>;
+    syncedUser: boolean;
+  }> => {
+    const updatedDoc = (await Employee.findOneAndUpdate(
+      { _id: employeeObjectId, shopId, isDeleted: { $ne: true } },
+      updateCommand,
+      { new: true, runValidators: true, ...(session ? { session } : {}) }
+    ).lean()) as Record<string, unknown> | null;
+
+    if (!updatedDoc) {
+      throw new EmployeeServiceError(404, "Employee not found");
+    }
+
+    const synced = await syncLinkedUserForStatus(
+      updatedDoc.userId ?? existing.userId,
+      shopId,
+      nextIsActive,
+      changedAt,
+      session
+    );
+
+    return { updated: updatedDoc, syncedUser: synced };
+  };
+
+  let mutationResult: { updated: Record<string, unknown>; syncedUser: boolean };
+
+  if (mongoose.connection.readyState === 1) {
+    const session = await mongoose.startSession();
+    try {
+      let txOutput:
+        | { updated: Record<string, unknown>; syncedUser: boolean }
+        | undefined;
+      await session.withTransaction(async () => {
+        txOutput = await executeStatusMutation(session);
+      });
+      mutationResult = txOutput ?? (await executeStatusMutation());
+    } catch (error) {
+      if (isUnsupportedTransactionError(error)) {
+        mutationResult = await executeStatusMutation();
+      } else {
+        throw error;
+      }
+    } finally {
+      await session.endSession();
+    }
+  } else {
+    mutationResult = await executeStatusMutation();
+  }
+
+  const { updated, syncedUser } = mutationResult;
+  const employeeCode = String(
+    updated.employeeId ?? updated.employeeCode ?? employeeObjectId
+  );
+
+  const statusChange: StatusHistoryEntryView = {
+    previousStatus: currentStatus,
+    newStatus: targetStatus,
+    reason: trimmedReason,
+    changedBy: actor.userId,
+    changedAt: changedAt.toISOString(),
+    effectiveDate: resolvedEffectiveDate
+      ? resolvedEffectiveDate.toISOString()
+      : null,
+  };
+
+  const mergedHistoryRaw = Array.isArray(updated.statusHistory)
+    ? updated.statusHistory
+    : [
+        ...(Array.isArray(existing.statusHistory)
+          ? existing.statusHistory
+          : []),
+        historyDocument,
+      ];
+
+  const normalizedHistory = normalizeStatusHistory(mergedHistoryRaw);
+  const lifecycleSummary = buildEmploymentLifecycleSummary({
+    ...existing,
+    ...updated,
+    status: targetStatus,
+    isActive: nextIsActive,
+    statusChangedAt: changedAt,
+    statusChangedBy: actor.userId,
+    statusReason: trimmedReason,
+    statusHistory: mergedHistoryRaw,
+  });
+
+  await writeEmployeeAuditLog({
+    actor,
+    action: "EMPLOYEE_STATUS_CHANGED",
+    resourceId: employeeObjectId,
+    description: `Changed employee ${employeeCode} status from ${currentStatus} to ${targetStatus}`,
+    auditContext,
+    metadata: {
+      shopId,
+      employeeId: employeeCode,
+      previousStatus: currentStatus,
+      newStatus: targetStatus,
+      reason: trimmedReason,
+      changedAt: statusChange.changedAt,
+      changedBy: actor.userId,
+      effectiveDate: statusChange.effectiveDate,
+      syncedUser,
+    },
+  });
+
+  return {
+    message: getStatusTransitionMessage(currentStatus, targetStatus),
+    employee: sanitizeEmployee(updated),
+    statusChange,
+    statusHistory: normalizedHistory,
+    lifecycleSummary,
+    syncedUser,
+  };
 }

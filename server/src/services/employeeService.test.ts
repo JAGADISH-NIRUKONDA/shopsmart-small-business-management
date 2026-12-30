@@ -9,11 +9,14 @@ import {
   EmployeeStatus,
   EmploymentType,
 } from "../models/Employee.js";
-import { UserRole } from "../models/User.js";
+import { RefreshToken } from "../models/RefreshToken.js";
+import { User, UserRole } from "../models/User.js";
 import {
   EmployeeServiceError,
+  assertActiveEmployeeAccess,
   buildEmployeeListQuery,
   buildEmployeeSort,
+  buildEmploymentLifecycleSummary,
   calculateProfileCompleteness,
   calculateServiceDuration,
   computeEmployeeFieldChanges,
@@ -23,6 +26,8 @@ import {
   listEmployees,
   serializeEmployeeDetails,
   updateEmployee,
+  updateEmployeeStatus,
+  validateEmployeeStatusTransition,
 } from "./employeeService.js";
 
 const originalFind = Employee.find;
@@ -32,6 +37,8 @@ const originalFindOne = Employee.findOne;
 const originalFindOneAndUpdate = Employee.findOneAndUpdate;
 const originalCreate = Employee.create;
 const originalAuditLogCreate = AuditLog.create;
+const originalUserFindOneAndUpdate = User.findOneAndUpdate;
+const originalRefreshTokenUpdateMany = RefreshToken.updateMany;
 
 afterEach(() => {
   Employee.find = originalFind;
@@ -41,6 +48,8 @@ afterEach(() => {
   Employee.findOneAndUpdate = originalFindOneAndUpdate;
   Employee.create = originalCreate;
   AuditLog.create = originalAuditLogCreate;
+  User.findOneAndUpdate = originalUserFindOneAndUpdate;
+  RefreshToken.updateMany = originalRefreshTokenUpdateMany;
 });
 
 describe("employeeService", () => {
@@ -401,5 +410,118 @@ describe("employeeService", () => {
       (capturedAudit?.metadata as { updatedBy?: string }).updatedBy,
       actorId
     );
+  });
+
+  it("validates status transitions, enforces active employee access, and builds lifecycle summary", async () => {
+    assert.equal(
+      validateEmployeeStatusTransition(
+        EmployeeStatus.ACTIVE,
+        EmployeeStatus.SUSPENDED,
+        "  Pending review  "
+      ),
+      "Pending review"
+    );
+
+    assert.throws(
+      () =>
+        validateEmployeeStatusTransition(
+          EmployeeStatus.RESIGNED,
+          EmployeeStatus.ACTIVE
+        ),
+      (err: unknown) =>
+        err instanceof EmployeeServiceError && err.statusCode === 400
+    );
+
+    const shopId = new mongoose.Types.ObjectId().toString();
+    const userId = new mongoose.Types.ObjectId().toString();
+    const employeeId = new mongoose.Types.ObjectId().toString();
+
+    Employee.findOne = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        userId,
+        shopId,
+        status: EmployeeStatus.SUSPENDED,
+        isActive: false,
+      }),
+    })) as unknown as typeof Employee.findOne;
+
+    await assert.rejects(
+      () =>
+        assertActiveEmployeeAccess({
+          userId,
+          role: UserRole.CASHIER,
+          shopId,
+        }),
+      (err: unknown) =>
+        err instanceof EmployeeServiceError && err.statusCode === 403
+    );
+
+    const summary = buildEmploymentLifecycleSummary({
+      status: EmployeeStatus.ACTIVE,
+      isActive: true,
+      joiningDate: new Date("2024-01-01T00:00:00.000Z"),
+      statusHistory: [
+        {
+          previousStatus: EmployeeStatus.ACTIVE,
+          newStatus: EmployeeStatus.SUSPENDED,
+          changedAt: new Date("2025-01-01T00:00:00.000Z"),
+        },
+        {
+          previousStatus: EmployeeStatus.SUSPENDED,
+          newStatus: EmployeeStatus.ACTIVE,
+          changedAt: new Date("2025-02-01T00:00:00.000Z"),
+        },
+      ],
+    });
+    assert.equal(summary.suspensionCount, 1);
+    assert.equal(summary.reactivationCount, 1);
+    assert.equal(summary.totalTransitions, 2);
+
+    Employee.findOne = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        userId,
+        employeeId: "EMP-900",
+        status: EmployeeStatus.ACTIVE,
+        isActive: true,
+        statusHistory: [],
+      }),
+    })) as unknown as typeof Employee.findOne;
+
+    Employee.findOneAndUpdate = (() => ({
+      lean: async () => ({
+        _id: employeeId,
+        shopId,
+        userId,
+        employeeId: "EMP-900",
+        status: EmployeeStatus.SUSPENDED,
+        isActive: false,
+        statusHistory: [
+          {
+            previousStatus: EmployeeStatus.ACTIVE,
+            newStatus: EmployeeStatus.SUSPENDED,
+            reason: "Audit check",
+            changedBy: userId,
+            changedAt: new Date(),
+          },
+        ],
+      }),
+    })) as unknown as typeof Employee.findOneAndUpdate;
+
+    let auditAction: unknown;
+    AuditLog.create = (async (entry: Record<string, unknown>) => {
+      auditAction = entry.action;
+      return entry;
+    }) as unknown as typeof AuditLog.create;
+
+    const statusResult = await updateEmployeeStatus(
+      employeeId,
+      { status: EmployeeStatus.SUSPENDED, reason: "Audit check" },
+      { userId, role: UserRole.SHOP_OWNER, shopId }
+    );
+    assert.equal(statusResult.statusChange.newStatus, EmployeeStatus.SUSPENDED);
+    assert.equal(auditAction, "EMPLOYEE_STATUS_CHANGED");
   });
 });
